@@ -10,3 +10,15 @@ services:
     envVars:
       - key: CHAOS_CONTROL_SECRET
         sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GDRIVE_CLIENT_ID
+        sync: false
+      - key: GDRIVE_CLIENT_SECRET
+        sync: false
+      - key: GDRIVE_REFRESH_TOKEN
+        sync: false
+      - key: GDRIVE_QUEUE_FOLDER_ID
+        value: 1qL_aufKwW_Fd4bmLSjfWhLkphwDLSiO8
+      - key: GDRIVE_RESULTS_FOLDER_ID
+        value: 1ukXLk60hdinr93L9-30LLFsH3heh3IW-
