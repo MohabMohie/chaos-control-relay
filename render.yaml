@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: chaos-control
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: python3 chaos_control_relay.py
+    healthCheckPath: /healthz
+    envVars:
+      - key: CHAOS_CONTROL_SECRET
+        sync: false
