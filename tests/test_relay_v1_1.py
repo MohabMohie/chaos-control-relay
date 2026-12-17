@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit and integration tests for ChaosControl Cloud Relay v1.1.0."""
+"""Unit and integration tests for ChaosControl Cloud Relay v1.1.1."""
 
 from __future__ import annotations
 
@@ -27,9 +27,9 @@ from scripts.print_render_drive_env import extract_drive_env_from_rclone
 TEST_SECRET = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
 
 
-def _ws_client_frame(opcode: int, payload: bytes) -> bytes:
+def _ws_client_frame(opcode: int, payload: bytes, *, fin: bool = True) -> bytes:
     mask = b"\x12\x34\x56\x78"
-    header = bytearray([0x80 | (opcode & 0x0F)])
+    header = bytearray([(0x80 if fin else 0x00) | (opcode & 0x0F)])
     n = len(payload)
     if n <= 125:
         header.append(0x80 | n)
@@ -72,8 +72,8 @@ async def _connect_mock_phone(
         if hline in (b"\r\n", b"\n", b""):
             break
 
-    opcode, raw_challenge = await relay._ws_read_frame(reader)
-    assert opcode == 0x1
+    fin, opcode, raw_challenge = await relay._ws_read_frame(reader)
+    assert fin is True and opcode == 0x1
     challenge = json.loads(raw_challenge.decode("utf-8"))
     nonce = challenge["nonce"]
     sig = hmac.new(secret.encode("utf-8"), nonce.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -87,15 +87,15 @@ async def _connect_mock_phone(
     writer.write(_ws_client_frame(0x1, auth_msg))
     await writer.drain()
 
-    opcode, raw_authed = await relay._ws_read_frame(reader)
-    assert opcode == 0x1
+    fin, opcode, raw_authed = await relay._ws_read_frame(reader)
+    assert fin is True and opcode == 0x1
     authed = json.loads(raw_authed.decode("utf-8"))
     assert authed.get("type") == "authed"
 
     async def _phone_loop() -> None:
         try:
             while True:
-                op, data = await relay._ws_read_frame(reader)
+                _fin, op, data = await relay._ws_read_frame(reader)
                 if op == 0x8:
                     break
                 if op != 0x1:
@@ -331,7 +331,8 @@ class RelayV11Tests(unittest.IsolatedAsyncioTestCase):
     async def test_healthz_and_post_batch_with_wait_ms_and_stop_bg(self) -> None:
         code, hz = await asyncio.to_thread(_http_call, "GET", f"{self.relay_url}/healthz", None, None)
         self.assertEqual(code, 200)
-        self.assertEqual(hz.get("version"), "1.1.0")
+        self.assertEqual(hz.get("version"), "1.1.1")
+        self.assertEqual(relay.VERSION, "1.1.1")
 
         await self._attach_phone()
 
@@ -665,6 +666,210 @@ class RelayV11Tests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(env_vars["GDRIVE_REFRESH_TOKEN"], "1//0sampleRefresh")
             self.assertEqual(env_vars["GDRIVE_QUEUE_FOLDER_ID"], relay.DEFAULT_GDRIVE_QUEUE_FOLDER_ID)
             self.assertEqual(env_vars["GDRIVE_RESULTS_FOLDER_ID"], relay.DEFAULT_GDRIVE_RESULTS_FOLDER_ID)
+
+    async def test_fragmented_32kb_rpc_result_with_interleaved_ping_reassembles_cleanly(self) -> None:
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.relay_port)
+        try:
+            key = base64.b64encode(b"frag-32kb-key!!!").decode("ascii")
+            handshake = (
+                f"GET /ws HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.relay_port}\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                f"Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            writer.write(handshake.encode("ascii"))
+            await writer.drain()
+
+            status_line = (await reader.readline()).decode("ascii")
+            self.assertIn("101", status_line)
+            while (await reader.readline()) not in (b"\r\n", b"\n", b""):
+                pass
+
+            fin, op, raw_challenge = await relay._ws_read_frame(reader)
+            self.assertTrue(fin)
+            self.assertEqual(op, 0x1)
+            nonce = json.loads(raw_challenge.decode("utf-8"))["nonce"]
+            sig = hmac.new(TEST_SECRET.encode("utf-8"), nonce.encode("utf-8"), hashlib.sha256).hexdigest()
+
+            auth_bytes = json.dumps({
+                "type": "auth",
+                "hmac": sig,
+                "device": "ROG-Fragment-Phone",
+                "sdk": 35,
+            }).encode("utf-8")
+            writer.write(_ws_client_frame(0x1, auth_bytes, fin=True))
+            await writer.drain()
+
+            fin, op, raw_authed = await relay._ws_read_frame(reader)
+            self.assertTrue(fin)
+            self.assertEqual(op, 0x1)
+            self.assertEqual(json.loads(raw_authed.decode("utf-8")).get("type"), "authed")
+
+            for _ in range(50):
+                if self.state.phone_writer is not None:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertIsNotNone(self.state.phone_writer)
+
+            # Fire POST /rpc concurrently while mock phone responds with 8x 4KB fragments + mid-stream PING
+            rpc_future = asyncio.create_task(
+                asyncio.to_thread(
+                    _http_call,
+                    "POST",
+                    f"{self.relay_url}/rpc",
+                    {"cmd": "tree", "max_nodes": 60},
+                    TEST_SECRET,
+                )
+            )
+
+            fin, op, rpc_raw = await relay._ws_read_frame(reader)
+            self.assertTrue(fin)
+            self.assertEqual(op, 0x1)
+            rpc_env = json.loads(rpc_raw.decode("utf-8"))
+            self.assertEqual(rpc_env["type"], "rpc")
+            req_id = rpc_env["id"]
+
+            nodes = [
+                {
+                    "id": f"@n{i}",
+                    "class": "android.widget.TextView",
+                    "text": f"عنصر الاختبار رقم {i} — ChaosControl accessibility node payload",
+                    "bounds": [40, 100 + i * 28, 1040, 126 + i * 28],
+                    "clickable": (i % 2 == 0),
+                }
+                for i in range(60)
+            ]
+            expected_result: dict[str, Any] = {
+                "ok": True,
+                "display_id": 4,
+                "viewport": [1080, 2400],
+                "nodes": nodes,
+                "padding": "",
+            }
+            target_total_bytes = 32 * 1024  # Exact 32,768-byte (32 KB) JSON message
+            base_bytes = json.dumps(
+                {"type": "rpc_result", "id": req_id, "result": expected_result},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            self.assertLess(len(base_bytes), target_total_bytes)
+            expected_result["padding"] = "X" * (target_total_bytes - len(base_bytes))
+            full_msg_bytes = json.dumps(
+                {"type": "rpc_result", "id": req_id, "result": expected_result},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            self.assertEqual(len(full_msg_bytes), target_total_bytes)
+
+            # Split 32 KB across 8 x 4 KB WebSocket data frames:
+            # 1x (FIN=0, opcode=0x1) + 6x (FIN=0, opcode=0x0) + interleaved (FIN=1, opcode=0x9 PING) + 1x (FIN=1, opcode=0x0)
+            chunk_size = 4096
+            chunks = [full_msg_bytes[i : i + chunk_size] for i in range(0, target_total_bytes, chunk_size)]
+            self.assertEqual(len(chunks), 8)
+
+            # Frame 1: FIN=0, opcode=0x1
+            writer.write(_ws_client_frame(0x1, chunks[0], fin=False))
+            await writer.drain()
+
+            # Frames 2..4: 3x (FIN=0, opcode=0x0)
+            for idx in (1, 2, 3):
+                writer.write(_ws_client_frame(0x0, chunks[idx], fin=False))
+                await writer.drain()
+
+            # Interleaved control frame mid-stream per RFC 6455 Section 5.4: FIN=1, opcode=0x9 (PING)
+            ping_payload = b"envoy-midstream-ping"
+            writer.write(_ws_client_frame(0x9, ping_payload, fin=True))
+            await writer.drain()
+
+            # Verify relay immediately answers PING with PONG without disturbing frag_buf
+            pong_fin, pong_op, pong_data = await asyncio.wait_for(
+                relay._ws_read_frame(reader),
+                timeout=3.0,
+            )
+            self.assertTrue(pong_fin)
+            self.assertEqual(pong_op, 0xA)
+            self.assertEqual(pong_data, ping_payload)
+
+            # Frames 5..7: remaining 3x (FIN=0, opcode=0x0) -> total 6x (FIN=0, opcode=0x0)
+            for idx in (4, 5, 6):
+                writer.write(_ws_client_frame(0x0, chunks[idx], fin=False))
+                await writer.drain()
+
+            # Frame 8: final continuation frame (FIN=1, opcode=0x0)
+            writer.write(_ws_client_frame(0x0, chunks[7], fin=True))
+            await writer.drain()
+
+            http_code, rpc_http_res = await asyncio.wait_for(rpc_future, timeout=5.0)
+            self.assertEqual(http_code, 200)
+            self.assertTrue(rpc_http_res.get("ok"))
+            self.assertEqual(len(rpc_http_res.get("nodes", [])), 60)
+            self.assertEqual(rpc_http_res, expected_result)
+            # Phone WebSocket remains live after completing the fragmented 32 KB RPC
+            self.assertIsNotNone(self.state.phone_writer)
+        finally:
+            writer.close()
+
+    async def test_malformed_json_frame_logs_and_preserves_live_phone_websocket(self) -> None:
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.relay_port)
+        try:
+            key = base64.b64encode(b"bad-json-survive").decode("ascii")
+            writer.write(
+                (
+                    f"GET /ws HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{self.relay_port}\r\n"
+                    f"Upgrade: websocket\r\n"
+                    f"Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {key}\r\n"
+                    f"Sec-WebSocket-Version: 13\r\n\r\n"
+                ).encode("ascii")
+            )
+            await writer.drain()
+            await reader.readline()
+            while (await reader.readline()) not in (b"\r\n", b"\n", b""):
+                pass
+
+            _, _, raw_challenge = await relay._ws_read_frame(reader)
+            nonce = json.loads(raw_challenge.decode("utf-8"))["nonce"]
+            sig = hmac.new(TEST_SECRET.encode("utf-8"), nonce.encode("utf-8"), hashlib.sha256).hexdigest()
+            writer.write(
+                _ws_client_frame(
+                    0x1,
+                    json.dumps({"type": "auth", "hmac": sig, "device": "ROG-Resilient", "sdk": 35}).encode("utf-8"),
+                    fin=True,
+                )
+            )
+            await writer.drain()
+            _, _, raw_authed = await relay._ws_read_frame(reader)
+            self.assertEqual(json.loads(raw_authed.decode("utf-8")).get("type"), "authed")
+
+            # Send fragmented malformed JSON + unsolicited PONG + invalid UTF-8
+            writer.write(_ws_client_frame(0x1, b'{"type":"rpc_result",broken', fin=False))
+            writer.write(_ws_client_frame(0xA, b"unsolicited-pong", fin=True))
+            writer.write(_ws_client_frame(0x0, b"_tail", fin=True))
+            writer.write(_ws_client_frame(0x1, b"\xff\xfe\xfd", fin=True))
+            await writer.drain()
+            await asyncio.sleep(0.05)
+
+            # Phone must remain connected and handle subsequent valid RPCs normally
+            self.assertIsNotNone(self.state.phone_writer)
+
+            rpc_task = asyncio.create_task(
+                asyncio.to_thread(_http_call, "POST", f"{self.relay_url}/rpc", {"cmd": "ping"}, TEST_SECRET)
+            )
+            fin, op, rpc_frame = await asyncio.wait_for(relay._ws_read_frame(reader), timeout=3.0)
+            self.assertTrue(fin)
+            self.assertEqual(op, 0x1)
+            req_id = json.loads(rpc_frame.decode("utf-8"))["id"]
+
+            reply = json.dumps({"type": "rpc_result", "id": req_id, "result": {"ok": True, "survived": True}}).encode("utf-8")
+            writer.write(_ws_client_frame(0x1, reply, fin=True))
+            await writer.drain()
+
+            code, body = await asyncio.wait_for(rpc_task, timeout=3.0)
+            self.assertEqual(code, 200)
+            self.assertEqual(body, {"ok": True, "survived": True})
+        finally:
+            writer.close()
 
 
 if __name__ == "__main__":

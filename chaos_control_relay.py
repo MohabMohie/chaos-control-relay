@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-chaos_control_relay.py - Pure-stdlib Python 3.11+ Cloud Relay for ChaosControl (v1.1.0).
+chaos_control_relay.py - Pure-stdlib Python 3.11+ Cloud Relay for ChaosControl (v1.1.1).
 
 Capabilities:
   - WSS/WS phone tunnel (/ws) with SHA-1 RFC 6455 upgrade + HMAC-SHA256 challenge-response
@@ -34,8 +34,10 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-RELAY_VERSION = "1.1.0"
+VERSION = "1.1.1"
+RELAY_VERSION = VERSION
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 
 GOOGLE_AGENT_UA = (
     "Mozilla/5.0 (compatible; Google-Agent; "
@@ -243,8 +245,9 @@ async def _ws_send_frame(writer: asyncio.StreamWriter, opcode: int, payload: byt
     await writer.drain()
 
 
-async def _ws_read_frame(reader: asyncio.StreamReader) -> tuple[int, bytes]:
+async def _ws_read_frame(reader: asyncio.StreamReader) -> tuple[bool, int, bytes]:
     b0, b1 = await reader.readexactly(2)
+    fin = (b0 & 0x80) != 0
     opcode = b0 & 0x0F
     masked = (b1 & 0x80) != 0
     length = b1 & 0x7F
@@ -252,14 +255,14 @@ async def _ws_read_frame(reader: asyncio.StreamReader) -> tuple[int, bytes]:
         (length,) = struct.unpack("!H", await reader.readexactly(2))
     elif length == 127:
         (length,) = struct.unpack("!Q", await reader.readexactly(8))
-    if length > 6 * 1024 * 1024:
+    if length > MAX_MESSAGE_BYTES:
         raise ValueError("Frame too large")
     mask = await reader.readexactly(4) if masked else b""
     data = bytearray(await reader.readexactly(length))
     if masked:
         for i in range(length):
             data[i] ^= mask[i & 3]
-    return opcode, bytes(data)
+    return fin, opcode, bytes(data)
 
 
 async def send_phone_action(
@@ -939,18 +942,68 @@ async def _handle_ws(
     nonce = secrets.token_hex(24)
     await _ws_send_frame(writer, 0x1, json.dumps({"type": "challenge", "nonce": nonce}).encode("utf-8"))
     authed = False
+    frag_buf = bytearray()
+    frag_opcode = 0
 
     try:
         while True:
-            opcode, payload = await _ws_read_frame(reader)
-            if opcode == 0x8:
-                break
-            if opcode == 0x9:
-                await _ws_send_frame(writer, 0xA, payload)
+            fin, opcode, payload = await _ws_read_frame(reader)
+            # RFC 6455 Section 5.4: control frames (opcode >= 0x8) may arrive
+            # interleaved between fragmented data frames without disturbing frag_buf.
+            if opcode >= 0x8:
+                if opcode == 0x8:
+                    break
+                if opcode == 0x9:
+                    async with state.write_lock:
+                        await _ws_send_frame(writer, 0xA, payload)
+                    continue
+                if opcode == 0xA:
+                    continue
                 continue
-            if opcode != 0x1:
+
+            if opcode in (0x1, 0x2):
+                frag_buf.clear()
+                frag_opcode = opcode
+                if len(payload) > MAX_MESSAGE_BYTES:
+                    raise ValueError("WebSocket message exceeds MAX_MESSAGE_BYTES")
+                frag_buf.extend(payload)
+            elif opcode == 0x0 and frag_opcode != 0:
+                if len(frag_buf) + len(payload) > MAX_MESSAGE_BYTES:
+                    raise ValueError("WebSocket message exceeds MAX_MESSAGE_BYTES")
+                frag_buf.extend(payload)
+            else:
                 continue
-            msg = json.loads(payload.decode("utf-8"))
+
+            if not fin:
+                continue
+
+            completed_opcode = frag_opcode
+            raw_msg = bytes(frag_buf)
+            frag_buf.clear()
+            frag_opcode = 0
+
+            if completed_opcode != 0x1:
+                continue
+
+            try:
+                msg = json.loads(raw_msg.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                frag_buf.clear()
+                frag_opcode = 0
+                print(
+                    f"[ws] ignoring malformed UTF-8/JSON message ({len(raw_msg)} bytes): {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+            if not isinstance(msg, dict):
+                print(
+                    f"[ws] ignoring non-object JSON message ({type(msg).__name__})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+
             mtype = msg.get("type")
             if mtype == "auth" and not authed:
                 expected = hmac.new(
@@ -959,28 +1012,30 @@ async def _handle_ws(
                     hashlib.sha256,
                 ).hexdigest()
                 if not hmac.compare_digest(expected, str(msg.get("hmac", ""))):
+                    async with state.write_lock:
+                        await _ws_send_frame(
+                            writer,
+                            0x1,
+                            json.dumps({"type": "error", "error": "HMAC mismatch"}).encode("utf-8"),
+                        )
+                    break
+                authed = True
+                async with state.write_lock:
+                    if state.phone_writer and state.phone_writer is not writer:
+                        try:
+                            state.phone_writer.close()
+                        except Exception:
+                            pass
+                    state.phone_writer = writer
+                    state.phone_meta = {
+                        "device": msg.get("device", "Android"),
+                        "sdk": msg.get("sdk", 0),
+                    }
                     await _ws_send_frame(
                         writer,
                         0x1,
-                        json.dumps({"type": "error", "error": "HMAC mismatch"}).encode("utf-8"),
+                        json.dumps({"type": "authed", "protocol": 1}).encode("utf-8"),
                     )
-                    break
-                authed = True
-                if state.phone_writer and state.phone_writer is not writer:
-                    try:
-                        state.phone_writer.close()
-                    except Exception:
-                        pass
-                state.phone_writer = writer
-                state.phone_meta = {
-                    "device": msg.get("device", "Android"),
-                    "sdk": msg.get("sdk", 0),
-                }
-                await _ws_send_frame(
-                    writer,
-                    0x1,
-                    json.dumps({"type": "authed", "protocol": 1}).encode("utf-8"),
-                )
             elif mtype == "rpc_result" and authed and state.phone_writer is writer:
                 fut = state.pending.pop(str(msg.get("id", "")), None)
                 if fut and not fut.done():
@@ -1218,7 +1273,7 @@ async def serve(
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="ChaosControl Cloud Relay (v1.1.0)")
+    p = argparse.ArgumentParser(description="ChaosControl Cloud Relay (v1.1.1)")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=int(os.environ.get("PORT", "10000")))
     p.add_argument("--vault", help="Optional path to chaos-control-pairing-vault.json")
