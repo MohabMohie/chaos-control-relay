@@ -34,7 +34,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 RELAY_VERSION = VERSION
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
@@ -221,6 +221,11 @@ GEMINI_TOOL_DECLARATIONS: list[dict[str, Any]] = [
 
 
 class RelayState:
+    bg_display_active: bool = False
+    last_phone_activity: float = 0.0
+    active_runs: int = 0
+    idle_bg_timeout_s: float = 90.0
+
     def __init__(self, secret_hex: str) -> None:
         self.secret = secret_hex
         self.phone_writer: asyncio.StreamWriter | None = None
@@ -228,6 +233,10 @@ class RelayState:
         self.pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self.write_lock = asyncio.Lock()
         self.task_lock = asyncio.Lock()
+        self.bg_display_active: bool = False
+        self.last_phone_activity: float = 0.0
+        self.active_runs: int = 0
+        self.idle_bg_timeout_s: float = float(os.environ.get("CHAOS_IDLE_BG_TIMEOUT_S", "90"))
 
 
 async def _ws_send_frame(writer: asyncio.StreamWriter, opcode: int, payload: bytes) -> None:
@@ -289,8 +298,17 @@ async def send_phone_action(
             if state.phone_writer is None:
                 raise ConnectionError(PHONE_DISCONNECTED_MSG)
             frame = json.dumps({"type": "rpc", "id": req_id, "payload": payload}).encode("utf-8")
-            await _ws_send_frame(state.phone_writer, 0x1, frame)
-        return await asyncio.wait_for(fut, timeout=eff_timeout)
+            await _ws_send_frame(state.phone_writer, 1, frame)
+            state.last_phone_activity = time.monotonic()
+        res = await asyncio.wait_for(fut, timeout=eff_timeout)
+        state.last_phone_activity = time.monotonic()
+        if isinstance(res, dict) and res.get("ok") is True:
+            cmd_name = payload.get("cmd")
+            if cmd_name == "start_bg":
+                state.bg_display_active = True
+            elif cmd_name == "stop_bg":
+                state.bg_display_active = False
+        return res
     except asyncio.TimeoutError:
         state.pending.pop(req_id, None)
         return {"ok": False, "error": f"Phone RPC timed out after {eff_timeout:.1f}s"}
@@ -315,54 +333,58 @@ async def run_batch_steps(
     continue_on_error: bool = False,
 ) -> dict[str, Any]:
     """Execute a list of phone steps (including wait_ms) sequentially in one pass."""
-    results: list[dict[str, Any]] = []
-    all_ok = True
-    error_msg: str | None = None
-    stop_bg_invoked = False
-
+    state.active_runs += 1
     try:
-        for idx, raw_step in enumerate(steps):
-            if not isinstance(raw_step, dict):
-                all_ok = False
-                error_msg = f"Step {idx} must be a JSON object."
-                break
-            cmd = str(raw_step.get("cmd", "")).strip().lower()
-            if not cmd:
-                all_ok = False
-                error_msg = f"Step {idx} is missing 'cmd'."
-                break
+        results: list[dict[str, Any]] = []
+        all_ok = True
+        error_msg: str | None = None
+        stop_bg_invoked = False
 
-            if cmd == "wait_ms":
-                try:
-                    ms = max(0, min(60000, int(raw_step.get("ms", 1000))))
-                except (TypeError, ValueError):
-                    ms = 1000
-                await asyncio.sleep(ms / 1000.0)
-                results.append({"ok": True, "cmd": "wait_ms", "waited_ms": ms})
-                continue
+        try:
+            for idx, raw_step in enumerate(steps):
+                if not isinstance(raw_step, dict):
+                    all_ok = False
+                    error_msg = f"Step {idx} must be a JSON object."
+                    break
+                cmd = str(raw_step.get("cmd", "")).strip().lower()
+                if not cmd:
+                    all_ok = False
+                    error_msg = f"Step {idx} is missing 'cmd'."
+                    break
 
-            res = await send_phone_action(state, raw_step, timeout_s=20.0)
-            step_record = {"cmd": cmd, **res}
-            results.append(step_record)
-            if not res.get("ok", False) and not continue_on_error and not raw_step.get("continue_on_error", False):
-                all_ok = False
-                error_msg = str(res.get("error") or f"Step {idx} ({cmd}) failed.")
-                break
+                if cmd == "wait_ms":
+                    try:
+                        ms = max(0, min(60000, int(raw_step.get("ms", 1000))))
+                    except (TypeError, ValueError):
+                        ms = 1000
+                    await asyncio.sleep(ms / 1000.0)
+                    results.append({"ok": True, "cmd": "wait_ms", "waited_ms": ms})
+                    continue
+
+                res = await send_phone_action(state, raw_step, timeout_s=20.0)
+                step_record = {"cmd": cmd, **res}
+                results.append(step_record)
+                if not res.get("ok", False) and not continue_on_error and not raw_step.get("continue_on_error", False):
+                    all_ok = False
+                    error_msg = str(res.get("error") or f"Step {idx} ({cmd}) failed.")
+                    break
+        finally:
+            if stop_bg_on_complete and state.phone_writer is not None:
+                await send_phone_action(state, {"cmd": "stop_bg"}, timeout_s=10.0)
+                stop_bg_invoked = True
+
+        out: dict[str, Any] = {
+            "ok": all_ok,
+            "status": "completed" if all_ok else "error",
+            "steps_executed": len(results),
+            "results": results,
+            "stop_bg_invoked": stop_bg_invoked,
+        }
+        if error_msg:
+            out["error"] = error_msg
+        return out
     finally:
-        if stop_bg_on_complete and state.phone_writer is not None:
-            await send_phone_action(state, {"cmd": "stop_bg"}, timeout_s=10.0)
-            stop_bg_invoked = True
-
-    out: dict[str, Any] = {
-        "ok": all_ok,
-        "status": "completed" if all_ok else "error",
-        "steps_executed": len(results),
-        "results": results,
-        "stop_bg_invoked": stop_bg_invoked,
-    }
-    if error_msg:
-        out["error"] = error_msg
-    return out
+        state.active_runs = max(0, state.active_runs - 1)
 
 
 def _tool_call_to_phone_payload(fn_name: str, fn_args: dict[str, Any]) -> dict[str, Any]:
@@ -452,145 +474,149 @@ async def run_goal_loop(
     gemini_url: str | None = None,
 ) -> dict[str, Any]:
     """Run a bounded gemini-2.5-flash function-calling loop with HITL confirmation safety."""
-    bounded_steps = max(1, min(50, int(max_steps)))
-    steps_executed = 0
-    halted_for_confirmation = False
-    stop_bg_invoked = False
-    trace: list[dict[str, Any]] = []
-    contents: list[dict[str, Any]] = [
-        {"role": "user", "parts": [{"text": f"Goal: {goal}"}]},
-    ]
-
+    state.active_runs += 1
     try:
-        for _ in range(bounded_steps):
-            resp = await asyncio.to_thread(
-                _call_gemini_generate_content,
-                gemini_api_key,
-                contents,
-                gemini_url,
-            )
-            candidates = resp.get("candidates") or []
-            if not candidates:
-                return {
-                    "ok": False,
-                    "status": "error",
-                    "summary": "Gemini returned no candidates.",
-                    "steps_executed": steps_executed,
-                    "output": {"trace": trace},
-                }
+        bounded_steps = max(1, min(50, int(max_steps)))
+        steps_executed = 0
+        halted_for_confirmation = False
+        stop_bg_invoked = False
+        trace: list[dict[str, Any]] = []
+        contents: list[dict[str, Any]] = [
+            {"role": "user", "parts": [{"text": f"Goal: {goal}"}]},
+        ]
 
-            model_content = candidates[0].get("content") or {"role": "model", "parts": []}
-            parts = model_content.get("parts") or []
-            contents.append(model_content)
-
-            fc_list = [
-                p["functionCall"]
-                for p in parts
-                if isinstance(p, dict) and isinstance(p.get("functionCall"), dict)
-            ]
-            if not fc_list:
-                text_out = "\n".join(
-                    str(p.get("text", ""))
-                    for p in parts
-                    if isinstance(p, dict) and p.get("text") and not p.get("thought")
-                ).strip()
-                summary = text_out or "Goal completed."
-                return {
-                    "ok": True,
-                    "status": "completed",
-                    "summary": summary,
-                    "steps_executed": steps_executed,
-                    "output": text_out,
-                    "trace": trace,
-                }
-
-            fn_responses: list[dict[str, Any]] = []
-            for fc in fc_list:
-                fn_name = str(fc.get("name", "")).strip()
-                fn_args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
-
-                if fn_name == "require_user_confirmation":
-                    halted_for_confirmation = True
-                    summary = str(
-                        fn_args.get("summary")
-                        or "User confirmation required before executing irreversible action."
-                    )
-                    proposed = fn_args.get("proposed_action")
-                    trace.append({
-                        "tool": fn_name,
-                        "args": fn_args,
-                        "status": "confirmation_required",
-                    })
+        try:
+            for _ in range(bounded_steps):
+                resp = await asyncio.to_thread(
+                    _call_gemini_generate_content,
+                    gemini_api_key,
+                    contents,
+                    gemini_url,
+                )
+                candidates = resp.get("candidates") or []
+                if not candidates:
                     return {
-                        "ok": True,
-                        "status": "confirmation_required",
-                        "summary": summary,
-                        "proposed_action": proposed,
+                        "ok": False,
+                        "status": "error",
+                        "summary": "Gemini returned no candidates.",
                         "steps_executed": steps_executed,
-                        "output": {
-                            "proposed_action": proposed,
-                            "trace": trace,
-                        },
+                        "output": {"trace": trace},
                     }
 
-                if fn_name == "finish_task":
-                    summary = str(fn_args.get("summary") or "Goal completed.")
-                    out_val = fn_args.get("output", summary)
-                    trace.append({"tool": fn_name, "args": fn_args, "status": "completed"})
+                model_content = candidates[0].get("content") or {"role": "model", "parts": []}
+                parts = model_content.get("parts") or []
+                contents.append(model_content)
+
+                fc_list = [
+                    p["functionCall"]
+                    for p in parts
+                    if isinstance(p, dict) and isinstance(p.get("functionCall"), dict)
+                ]
+                if not fc_list:
+                    text_out = "\n".join(
+                        str(p.get("text", ""))
+                        for p in parts
+                        if isinstance(p, dict) and p.get("text") and not p.get("thought")
+                    ).strip()
+                    summary = text_out or "Goal completed."
                     return {
                         "ok": True,
                         "status": "completed",
                         "summary": summary,
                         "steps_executed": steps_executed,
-                        "output": out_val,
+                        "output": text_out,
                         "trace": trace,
                     }
 
-                if fn_name in PHONE_TOOL_NAMES:
-                    if steps_executed >= bounded_steps:
+                fn_responses: list[dict[str, Any]] = []
+                for fc in fc_list:
+                    fn_name = str(fc.get("name", "")).strip()
+                    fn_args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+
+                    if fn_name == "require_user_confirmation":
+                        halted_for_confirmation = True
+                        summary = str(
+                            fn_args.get("summary")
+                            or "User confirmation required before executing irreversible action."
+                        )
+                        proposed = fn_args.get("proposed_action")
+                        trace.append({
+                            "tool": fn_name,
+                            "args": fn_args,
+                            "status": "confirmation_required",
+                        })
                         return {
-                            "ok": False,
-                            "status": "max_steps_exceeded",
-                            "summary": f"Reached max_steps ({bounded_steps}) without completing goal.",
+                            "ok": True,
+                            "status": "confirmation_required",
+                            "summary": summary,
+                            "proposed_action": proposed,
                             "steps_executed": steps_executed,
-                            "output": {"trace": trace},
+                            "output": {
+                                "proposed_action": proposed,
+                                "trace": trace,
+                            },
                         }
-                    rpc_payload = _tool_call_to_phone_payload(fn_name, fn_args)
-                    steps_executed += 1
-                    phone_res = await send_phone_action(state, rpc_payload, timeout_s=20.0)
-                    trace.append({
-                        "tool": fn_name,
-                        "args": fn_args,
-                        "result": _redact_large_fields(phone_res),
-                    })
-                    fn_responses.append({
-                        "functionResponse": {
-                            "name": fn_name,
-                            "response": phone_res,
-                        }
-                    })
-                else:
-                    fn_responses.append({
-                        "functionResponse": {
-                            "name": fn_name,
-                            "response": {"ok": False, "error": f"Unsupported function: {fn_name}"},
-                        }
-                    })
 
-            contents.append({"role": "user", "parts": fn_responses})
+                    if fn_name == "finish_task":
+                        summary = str(fn_args.get("summary") or "Goal completed.")
+                        out_val = fn_args.get("output", summary)
+                        trace.append({"tool": fn_name, "args": fn_args, "status": "completed"})
+                        return {
+                            "ok": True,
+                            "status": "completed",
+                            "summary": summary,
+                            "steps_executed": steps_executed,
+                            "output": out_val,
+                            "trace": trace,
+                        }
 
-        return {
-            "ok": False,
-            "status": "max_steps_exceeded",
-            "summary": f"Reached max_steps ({bounded_steps}) without completing goal.",
-            "steps_executed": steps_executed,
-            "output": {"trace": trace},
-        }
+                    if fn_name in PHONE_TOOL_NAMES:
+                        if steps_executed >= bounded_steps:
+                            return {
+                                "ok": False,
+                                "status": "max_steps_exceeded",
+                                "summary": f"Reached max_steps ({bounded_steps}) without completing goal.",
+                                "steps_executed": steps_executed,
+                                "output": {"trace": trace},
+                            }
+                        rpc_payload = _tool_call_to_phone_payload(fn_name, fn_args)
+                        steps_executed += 1
+                        phone_res = await send_phone_action(state, rpc_payload, timeout_s=20.0)
+                        trace.append({
+                            "tool": fn_name,
+                            "args": fn_args,
+                            "result": _redact_large_fields(phone_res),
+                        })
+                        fn_responses.append({
+                            "functionResponse": {
+                                "name": fn_name,
+                                "response": phone_res,
+                            }
+                        })
+                    else:
+                        fn_responses.append({
+                            "functionResponse": {
+                                "name": fn_name,
+                                "response": {"ok": False, "error": f"Unsupported function: {fn_name}"},
+                            }
+                        })
+
+                contents.append({"role": "user", "parts": fn_responses})
+
+            return {
+                "ok": False,
+                "status": "max_steps_exceeded",
+                "summary": f"Reached max_steps ({bounded_steps}) without completing goal.",
+                "steps_executed": steps_executed,
+                "output": {"trace": trace},
+            }
+        finally:
+            if stop_bg_on_complete and not halted_for_confirmation and state.phone_writer is not None:
+                await send_phone_action(state, {"cmd": "stop_bg"}, timeout_s=10.0)
+                stop_bg_invoked = True
+                trace.append({"tool": "stop_bg", "auto_cleanup": stop_bg_invoked})
     finally:
-        if stop_bg_on_complete and not halted_for_confirmation and state.phone_writer is not None:
-            await send_phone_action(state, {"cmd": "stop_bg"}, timeout_s=10.0)
-            stop_bg_invoked = True
-            trace.append({"tool": "stop_bg", "auto_cleanup": stop_bg_invoked})
+        state.active_runs = max(0, state.active_runs - 1)
 
 
 class DriveOAuthClient:
@@ -764,76 +790,80 @@ async def _execute_drive_task_payload(
     task_id: str,
     task_doc: dict[str, Any],
 ) -> dict[str, Any]:
-    steps = task_doc.get("steps") if isinstance(task_doc.get("steps"), list) else []
-    goal = str(task_doc.get("goal") or "").strip()
-    max_steps = int(task_doc.get("max_steps", 15))
-    stop_bg = bool(task_doc.get("stop_bg_on_complete", True))
-    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    state.active_runs += 1
+    try:
+        steps = task_doc.get("steps") if isinstance(task_doc.get("steps"), list) else []
+        goal = str(task_doc.get("goal") or "").strip()
+        max_steps = int(task_doc.get("max_steps", 15))
+        stop_bg = bool(task_doc.get("stop_bg_on_complete", True))
+        gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
 
-    total_steps = 0
-    status = "completed"
-    summary = "No steps or goal executed."
-    output_obj: Any = {}
-    halted_for_confirmation = False
+        total_steps = 0
+        status = "completed"
+        summary = "No steps or goal executed."
+        output_obj: Any = {}
+        halted_for_confirmation = False
 
-    async with state.task_lock:
-        try:
-            if steps:
-                batch_res = await run_batch_steps(
-                    state,
-                    steps,
-                    stop_bg_on_complete=False,
-                    continue_on_error=bool(task_doc.get("continue_on_error", False)),
-                )
-                total_steps += int(batch_res.get("steps_executed", 0))
-                output_obj["batch"] = batch_res
-                if not batch_res.get("ok", False):
-                    status = "error"
-                    summary = str(batch_res.get("error") or "Batch steps failed.")
-                else:
-                    summary = f"Executed {total_steps} batch step(s)."
-
-            if status != "error" and goal:
-                if gemini_key:
-                    goal_res = await run_goal_loop(
+        async with state.task_lock:
+            try:
+                if steps:
+                    batch_res = await run_batch_steps(
                         state,
-                        goal=goal,
-                        gemini_api_key=gemini_key,
-                        max_steps=max_steps,
+                        steps,
                         stop_bg_on_complete=False,
+                        continue_on_error=bool(task_doc.get("continue_on_error", False)),
                     )
-                    total_steps += int(goal_res.get("steps_executed", 0))
-                    output_obj["goal"] = goal_res
-                    status = str(goal_res.get("status") or "completed")
-                    summary = str(goal_res.get("summary") or summary)
-                    if status == "confirmation_required":
-                        halted_for_confirmation = True
-                elif not steps:
-                    status = "error"
-                    summary = "Task specifies 'goal', but GEMINI_API_KEY is not configured on relay."
-                else:
-                    output_obj["goal_skipped"] = "GEMINI_API_KEY is not set"
-        except Exception as exc:
-            status = "error"
-            summary = f"Task execution error: {exc}"
-        finally:
-            if stop_bg and not halted_for_confirmation and state.phone_writer is not None:
-                await send_phone_action(state, {"cmd": "stop_bg"}, timeout_s=10.0)
+                    total_steps += int(batch_res.get("steps_executed", 0))
+                    output_obj["batch"] = batch_res
+                    if not batch_res.get("ok", False):
+                        status = "error"
+                        summary = str(batch_res.get("error") or "Batch steps failed.")
+                    else:
+                        summary = f"Executed {total_steps} batch step(s)."
 
-    final_output: Any = output_obj
-    if set(output_obj.keys()) == {"goal"} and isinstance(output_obj["goal"], dict):
-        final_output = output_obj["goal"].get("output", output_obj["goal"])
-    elif set(output_obj.keys()) == {"batch"} and isinstance(output_obj["batch"], dict):
-        final_output = output_obj["batch"].get("results", output_obj["batch"])
+                if status != "error" and goal:
+                    if gemini_key:
+                        goal_res = await run_goal_loop(
+                            state,
+                            goal=goal,
+                            gemini_api_key=gemini_key,
+                            max_steps=max_steps,
+                            stop_bg_on_complete=False,
+                        )
+                        total_steps += int(goal_res.get("steps_executed", 0))
+                        output_obj["goal"] = goal_res
+                        status = str(goal_res.get("status") or "completed")
+                        summary = str(goal_res.get("summary") or summary)
+                        if status == "confirmation_required":
+                            halted_for_confirmation = True
+                    elif not steps:
+                        status = "error"
+                        summary = "Task specifies 'goal', but GEMINI_API_KEY is not configured on relay."
+                    else:
+                        output_obj["goal_skipped"] = "GEMINI_API_KEY is not set"
+            except Exception as exc:
+                status = "error"
+                summary = f"Task execution error: {exc}"
+            finally:
+                if stop_bg and not halted_for_confirmation and state.phone_writer is not None:
+                    await send_phone_action(state, {"cmd": "stop_bg"}, timeout_s=10.0)
 
-    return {
-        "task_id": task_id,
-        "status": status,
-        "summary": summary,
-        "steps_executed": total_steps,
-        "output": final_output,
-        "completed_at": datetime.now(timezone.utc).isoformat(),
-    }
+        final_output: Any = output_obj
+        if set(output_obj.keys()) == {"goal"} and isinstance(output_obj["goal"], dict):
+            final_output = output_obj["goal"].get("output", output_obj["goal"])
+        elif set(output_obj.keys()) == {"batch"} and isinstance(output_obj["batch"], dict):
+            final_output = output_obj["batch"].get("results", output_obj["batch"])
+
+        return {
+            "task_id": task_id,
+            "status": status,
+            "summary": summary,
+            "steps_executed": total_steps,
+            "output": final_output,
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+        }
+    finally:
+        state.active_runs = max(0, state.active_runs - 1)
 
 
 def _drive_credentials() -> tuple[str, str, str] | None:
@@ -920,6 +950,33 @@ async def drive_task_worker(state: RelayState, poll_interval_s: float = 3.0) -> 
         except Exception as exc:
             print(f"[drive_task_worker] warning: {exc}", file=sys.stderr, flush=True)
         await asyncio.sleep(poll_interval_s)
+
+
+async def idle_display_watchdog_loop(state: RelayState, poll_interval_s: float = 5.0) -> None:
+    """Background asyncio watchdog auto-releasing leaked idle off-screen VirtualDisplays."""
+    while True:
+        await asyncio.sleep(poll_interval_s)
+        try:
+            if (
+                state.phone_writer is not None
+                and state.bg_display_active
+                and state.active_runs == 0
+                and state.idle_bg_timeout_s > 0
+                and (time.monotonic() - state.last_phone_activity) >= state.idle_bg_timeout_s
+            ):
+                await send_phone_action(state, {"cmd": "stop_bg"}, timeout_s=10.0)
+                state.bg_display_active = False
+                print(
+                    "[watchdog] Auto-released idle background VirtualDisplay",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if state.phone_writer is None:
+                state.bg_display_active = False
+            print(f"[watchdog] warning: {exc}", file=sys.stderr, flush=True)
 
 
 async def _handle_ws(
@@ -1046,6 +1103,7 @@ async def _handle_ws(
         if state.phone_writer is writer:
             state.phone_writer = None
             state.phone_meta = None
+            state.bg_display_active = False
             for fut in list(state.pending.values()):
                 if not fut.done():
                     fut.set_result({"ok": False, "error": "Phone disconnected mid-RPC"})
@@ -1122,7 +1180,14 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 writer,
                 200,
                 "OK",
-                {"status": "ok", "service": "chaos-control-relay", "version": RELAY_VERSION},
+                {
+                    "status": "ok",
+                    "service": "chaos-control-relay",
+                    "version": RELAY_VERSION,
+                    "phone_connected": state.phone_writer is not None,
+                    "bg_display_active": state.bg_display_active,
+                    "idle_bg_timeout_s": state.idle_bg_timeout_s,
+                },
                 send_body=(method != "HEAD"),
             )
             return
@@ -1178,13 +1243,17 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 return
             stop_bg = bool(body.get("stop_bg_on_complete", True))
             cont_err = bool(body.get("continue_on_error", False))
-            async with state.task_lock:
-                result = await run_batch_steps(
-                    state,
-                    steps,
-                    stop_bg_on_complete=stop_bg,
-                    continue_on_error=cont_err,
-                )
+            state.active_runs += 1
+            try:
+                async with state.task_lock:
+                    result = await run_batch_steps(
+                        state,
+                        steps,
+                        stop_bg_on_complete=stop_bg,
+                        continue_on_error=cont_err,
+                    )
+            finally:
+                state.active_runs = max(0, state.active_runs - 1)
             await _send_http_json(writer, 200, "OK", result)
             return
 
@@ -1222,14 +1291,18 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 return
             max_steps = int(body.get("max_steps", 15))
             stop_bg = bool(body.get("stop_bg_on_complete", True))
-            async with state.task_lock:
-                result = await run_goal_loop(
-                    state,
-                    goal=goal,
-                    gemini_api_key=gemini_key,
-                    max_steps=max_steps,
-                    stop_bg_on_complete=stop_bg,
-                )
+            state.active_runs += 1
+            try:
+                async with state.task_lock:
+                    result = await run_goal_loop(
+                        state,
+                        goal=goal,
+                        gemini_api_key=gemini_key,
+                        max_steps=max_steps,
+                        stop_bg_on_complete=stop_bg,
+                    )
+            finally:
+                state.active_runs = max(0, state.active_runs - 1)
             await _send_http_json(writer, 200, "OK", result)
             return
 
@@ -1254,6 +1327,7 @@ async def serve(
         ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
         ssl_ctx.load_cert_chain(tls_cert, tls_key)
+
     server = await asyncio.start_server(
         lambda r, w: handle_client(state, r, w),
         host,
@@ -1261,19 +1335,21 @@ async def serve(
         ssl=ssl_ctx,
     )
     worker_task = asyncio.create_task(drive_task_worker(state))
+    watchdog_task = asyncio.create_task(idle_display_watchdog_loop(state))
     try:
         async with server:
             await server.serve_forever()
     finally:
-        worker_task.cancel()
-        try:
-            await worker_task
-        except asyncio.CancelledError:
-            pass
+        for bg_task in (watchdog_task, worker_task):
+            bg_task.cancel()
+            try:
+                await bg_task
+            except asyncio.CancelledError:
+                pass
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="ChaosControl Cloud Relay (v1.1.1)")
+    p = argparse.ArgumentParser(description=f"ChaosControl Cloud Relay (v{VERSION})")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=int(os.environ.get("PORT", "10000")))
     p.add_argument("--vault", help="Optional path to chaos-control-pairing-vault.json")

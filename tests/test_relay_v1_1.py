@@ -331,8 +331,8 @@ class RelayV11Tests(unittest.IsolatedAsyncioTestCase):
     async def test_healthz_and_post_batch_with_wait_ms_and_stop_bg(self) -> None:
         code, hz = await asyncio.to_thread(_http_call, "GET", f"{self.relay_url}/healthz", None, None)
         self.assertEqual(code, 200)
-        self.assertEqual(hz.get("version"), "1.1.1")
-        self.assertEqual(relay.VERSION, "1.1.1")
+        self.assertEqual(hz.get("version"), "1.1.2")
+        self.assertEqual(relay.VERSION, "1.1.2")
 
         await self._attach_phone()
 
@@ -870,6 +870,113 @@ class RelayV11Tests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(body, {"ok": True, "survived": True})
         finally:
             writer.close()
+
+    async def test_idle_watchdog_auto_stops_leaked_bg_display(self) -> None:
+        await self._attach_phone()
+        self.state.idle_bg_timeout_s = 0.15
+        wd_task = asyncio.create_task(
+            relay.idle_display_watchdog_loop(self.state, poll_interval_s=0.04)
+        )
+        try:
+            code, res = await asyncio.to_thread(
+                _http_call,
+                "POST",
+                f"{self.relay_url}/batch",
+                {
+                    "steps": [{"cmd": "start_bg"}, {"cmd": "tree"}],
+                    "stop_bg_on_complete": False,
+                },
+                TEST_SECRET,
+            )
+            self.assertEqual(code, 200)
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["stop_bg_invoked"])
+            self.assertTrue(self.state.bg_display_active)
+
+            hz_code, hz = await asyncio.to_thread(_http_call, "GET", f"{self.relay_url}/healthz")
+            self.assertEqual(hz_code, 200)
+            self.assertTrue(hz.get("phone_connected"))
+            self.assertTrue(hz.get("bg_display_active"))
+            self.assertEqual(hz.get("idle_bg_timeout_s"), 0.15)
+
+            deadline = time.monotonic() + 0.6
+            while time.monotonic() < deadline:
+                if not self.state.bg_display_active and any(
+                    c.get("cmd") == "stop_bg" for c in self.phone_cmds
+                ):
+                    break
+                await asyncio.sleep(0.02)
+
+            self.assertFalse(self.state.bg_display_active)
+            self.assertEqual(
+                [c["cmd"] for c in self.phone_cmds],
+                ["start_bg", "tree", "stop_bg"],
+            )
+        finally:
+            wd_task.cancel()
+            try:
+                await wd_task
+            except asyncio.CancelledError:
+                pass
+
+    async def test_idle_watchdog_skips_while_active_run_or_already_stopped(self) -> None:
+        await self._attach_phone()
+        self.state.idle_bg_timeout_s = 0.10
+        wd_task = asyncio.create_task(
+            relay.idle_display_watchdog_loop(self.state, poll_interval_s=0.03)
+        )
+        try:
+            batch_fut = asyncio.create_task(
+                asyncio.to_thread(
+                    _http_call,
+                    "POST",
+                    f"{self.relay_url}/batch",
+                    {
+                        "steps": [
+                            {"cmd": "start_bg"},
+                            {"cmd": "wait_ms", "ms": 220},
+                            {"cmd": "tree"},
+                        ],
+                        "stop_bg_on_complete": True,
+                    },
+                    TEST_SECRET,
+                )
+            )
+            start_deadline = time.monotonic() + 0.5
+            while time.monotonic() < start_deadline and not any(
+                c.get("cmd") == "start_bg" for c in self.phone_cmds
+            ):
+                await asyncio.sleep(0.01)
+
+            # Sleep longer than idle_bg_timeout_s while wait_ms is still in flight
+            await asyncio.sleep(0.14)
+            self.assertGreater(self.state.active_runs, 0)
+            self.assertTrue(self.state.bg_display_active)
+            self.assertNotIn("stop_bg", [c["cmd"] for c in self.phone_cmds])
+
+            code, res = await batch_fut
+            self.assertEqual(code, 200)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["stop_bg_invoked"])
+            self.assertEqual(self.state.active_runs, 0)
+            self.assertFalse(self.state.bg_display_active)
+            self.assertEqual(
+                [c["cmd"] for c in self.phone_cmds],
+                ["start_bg", "tree", "stop_bg"],
+            )
+
+            # Wait past idle_bg_timeout_s after clean teardown; verify no duplicate stop_bg
+            await asyncio.sleep(0.18)
+            self.assertEqual(
+                [c["cmd"] for c in self.phone_cmds].count("stop_bg"),
+                1,
+            )
+        finally:
+            wd_task.cancel()
+            try:
+                await wd_task
+            except asyncio.CancelledError:
+                pass
 
 
 if __name__ == "__main__":
