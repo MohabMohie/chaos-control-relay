@@ -715,7 +715,7 @@ def _build_canonical_aad_v2_stdlib(
         "task_id": task_id,
         "v": v,
     }
-    return json.dumps(aad_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return json.dumps(aad_obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
 def _build_canonical_aad_v3_stdlib(
@@ -759,7 +759,7 @@ def _build_canonical_aad_v3_stdlib(
         aad_obj["phase"] = phase
     if campaign_lease is not None:
         aad_obj["campaign_lease"] = campaign_lease
-    return json.dumps(aad_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return json.dumps(aad_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
 
 
 def _build_sig_transcript(prefix: bytes, aad: bytes, iv: bytes, ciphertext: bytes, tag: bytes) -> bytes:
@@ -1190,7 +1190,15 @@ def verify_blind_envelope_at_edge(
     if eff_revoked is None:
         raw_rev = os.environ.get("CHAOS_REVOKED_SPKIS", "").strip()
         if raw_rev:
-            eff_revoked = {tok.strip().lower() for tok in raw_rev.split(",") if tok.strip()}
+            parsed_rev: set[str] = set()
+            for tok in raw_rev.split(","):
+                pin = tok.strip().lower()
+                if not pin:
+                    continue
+                if not _HEX64_RE.fullmatch(pin):
+                    raise ValueError("CHAOS_REVOKED_SPKIS contains invalid non-64-hex SPKI pin")
+                parsed_rev.add(pin)
+            eff_revoked = parsed_rev
     if _chaos_crypto is not None:
         if is_chaos_envelope_v3(envelope_dict):
             return _chaos_crypto.verify_envelope_v3_signature_only(
@@ -2347,14 +2355,16 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
                 fp,
             ) from exc
         if (orig[0] == "https" and dest[0] != "https") or dest != orig:
+            orig_host = f"[{orig[1]}]" if ":" in orig[1] else orig[1]
+            dest_host = f"[{dest[1]}]" if ":" in dest[1] else dest[1]
             raise _RedirectRefusedError(
                 req.full_url,
                 code,
-                f"origin change from {orig[0]}://{orig[1]}:{orig[2]} to {dest[0]}://{dest[1]}:{dest[2]}",
+                f"origin change from {orig[0]}://{orig_host}:{orig[2]} to {dest[0]}://{dest_host}:{dest[2]}",
                 headers,
                 fp,
             )
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
 
 
 def _http_request_bytes(
@@ -2365,7 +2375,11 @@ def _http_request_bytes(
     timeout_s: float = 30.0,
     max_response_bytes: int = MAX_HTTP_RESPONSE_BYTES,
 ) -> tuple[int, bytes]:
-    base_url = url.split("?", 1)[0]
+    base_url = url.split("?", 1)[0].split("#", 1)[0]
+    try:
+        _url_origin(url)
+    except ValueError as exc:
+        raise RuntimeError(f"Refused unsafe URL on {method} {base_url}: {exc}") from exc
     req_headers = {"User-Agent": GOOGLE_AGENT_UA, **headers}
     req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
     opener = urllib.request.build_opener(_SafeRedirectHandler())
@@ -3123,7 +3137,7 @@ async def _execute_drive_task_payload(
         env_v2 = extract_chaos_envelope_v2(task_doc)
         if env_v2 is not None:
             _reject_mixed_envelope_fields(task_doc, env_v2)
-            edge_info = await asyncio.to_thread(verify_blind_envelope_at_edge, env_v2)
+            edge_info = await asyncio.to_thread(verify_blind_envelope_at_edge, env_v2, now_ms=state.now_ms())
             env_phase = str(env_v2.get("phase") or edge_info.get("phase") or "").strip().upper()
             if env_phase == "INVESTIGATE" and (
                 bool(task_doc.get("contains_mutations", False)) or bool(env_v2.get("contains_mutations", False))
@@ -4459,7 +4473,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             if env_v2 is not None:
                 try:
                     _reject_mixed_envelope_fields(payload, env_v2)
-                    edge_meta = await asyncio.to_thread(verify_blind_envelope_at_edge, env_v2)
+                    edge_meta = await asyncio.to_thread(verify_blind_envelope_at_edge, env_v2, now_ms=state.now_ms())
                     env_phase = str(env_v2.get("phase") or edge_meta.get("phase") or "").strip().upper()
                     if env_phase == "INVESTIGATE" and (
                         bool(payload.get("contains_mutations", False)) or bool(env_v2.get("contains_mutations", False))
@@ -4625,7 +4639,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             if env_v2 is not None:
                 try:
                     _reject_mixed_envelope_fields(body, env_v2)
-                    edge_meta = await asyncio.to_thread(verify_blind_envelope_at_edge, env_v2)
+                    edge_meta = await asyncio.to_thread(verify_blind_envelope_at_edge, env_v2, now_ms=state.now_ms())
                     env_phase = str(env_v2.get("phase") or edge_meta.get("phase") or "").strip().upper()
                     if env_phase == "INVESTIGATE" and (
                         bool(body.get("contains_mutations", False)) or bool(env_v2.get("contains_mutations", False))
