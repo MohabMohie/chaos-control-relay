@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import copy
 import hashlib
 import hmac
 import json
@@ -460,6 +461,21 @@ _SIG_DOMAIN_PREFIX_V3 = b"ChaosEnvelope-v3-SIG\x00"
 _MAX_ENVELOPE_TTL_MS = 300_000
 _MAX_CAMPAIGN_LEASE_TTL_MS = 900_000
 _MAX_FUTURE_SKEW_MS = 30_000
+_MAX_CIPHERTEXT_B64_LEN = MAX_MESSAGE_BYTES * 4 // 3 + 4
+_REQUIRED_CAMPAIGN_LEASE_KEYS: tuple[str, ...] = (
+    "campaign_id",
+    "plan_digest_sha256",
+    "steps_sha256",
+    "issued_at_ms",
+    "expires_at_ms",
+    "wave_index",
+    "max_waves",
+    "max_approval_budget",
+    "approvals_consumed",
+    "mid_run_approval_policy",
+    "post_run_approval_policy",
+    "unexpected_policy",
+)
 _VALID_CAMPAIGN_PHASES: frozenset[str] = frozenset({
     "INVESTIGATE",
     "APPROVE_ONCE",
@@ -648,18 +664,29 @@ def _require_json_int(value: Any, name: str) -> int:
     return value
 
 
-def _decode_strict_b64(raw: Any, field_name: str) -> bytes:
+def _decode_strict_b64(
+    raw: Any,
+    field_name: str,
+    *,
+    max_b64_len: int | None = None,
+    exact_b64_len: int | None = None,
+) -> bytes:
     if not isinstance(raw, str):
-        raise ValueError(f"ENVELOPE_MALFORMED: {field_name} must be a base64 string")
-    text = raw.strip()
-    if not text or len(text) % 4 != 0:
-        raise ValueError(f"ENVELOPE_MALFORMED: {field_name} must be valid padded base64")
+        raise ValueError(f"{field_name} must be a base64 string")
+    if exact_b64_len is not None and len(raw) != exact_b64_len:
+        raise ValueError(f"{field_name} must be exactly {exact_b64_len} base64 chars")
+    if max_b64_len is not None and len(raw) > max_b64_len:
+        raise ValueError(f"{field_name} exceeds maximum length ({max_b64_len} base64 chars)")
+    if not raw or len(raw) % 4 != 0:
+        raise ValueError(f"{field_name} must be valid padded base64")
     try:
-        decoded = base64.b64decode(text, validate=True)
+        decoded = base64.b64decode(raw, validate=True)
     except Exception as exc:
-        raise ValueError(f"ENVELOPE_MALFORMED: invalid base64 in {field_name}") from exc
+        raise ValueError(f"invalid base64 in {field_name}") from exc
     if not decoded:
-        raise ValueError(f"ENVELOPE_MALFORMED: {field_name} decoded to empty bytes")
+        raise ValueError(f"{field_name} decoded to empty bytes")
+    if base64.b64encode(decoded).decode("ascii") != raw:
+        raise ValueError(f"{field_name} must be canonical padded base64")
     return decoded
 
 
@@ -743,42 +770,50 @@ def _build_sig_transcript(prefix: bytes, aad: bytes, iv: bytes, ciphertext: byte
     return b"".join(parts)
 
 
-def _validate_campaign_lease_header_stdlib(raw_lease: Any, env_phase: str) -> None:
+def _validate_campaign_lease_header_stdlib(
+    raw_lease: Any,
+    env_phase: str,
+    *,
+    env_steps_sha256: str = "",
+    now_ms: int | None = None,
+) -> None:
     if not isinstance(raw_lease, dict):
         raise ValueError("CAMPAIGN_LEASE_INVALID: campaign_lease must be a JSON object")
-    campaign_id = raw_lease.get("campaign_id")
+    missing = [k for k in _REQUIRED_CAMPAIGN_LEASE_KEYS if k not in raw_lease]
+    if missing:
+        raise ValueError(f"CAMPAIGN_LEASE_INVALID: missing required campaign_lease key(s): {missing}")
+    campaign_id = raw_lease["campaign_id"]
     if not isinstance(campaign_id, str) or not campaign_id.strip():
         raise ValueError("CAMPAIGN_LEASE_INVALID: campaign_id is required")
-    raw_plan = raw_lease.get("plan_digest_sha256")
+    raw_plan = raw_lease["plan_digest_sha256"]
     plan_digest = raw_plan.strip().lower() if isinstance(raw_plan, str) else ""
     if not _HEX64_RE.fullmatch(plan_digest):
         raise ValueError("CAMPAIGN_LEASE_INVALID: plan_digest_sha256 must be 64-char lowercase hex")
-    raw_steps = raw_lease.get("steps_sha256", "")
-    if raw_steps is None:
-        steps_sha = ""
-    elif isinstance(raw_steps, str):
-        steps_sha = raw_steps.strip().lower()
-    else:
+    raw_steps = raw_lease["steps_sha256"]
+    if not isinstance(raw_steps, str):
         raise ValueError("CAMPAIGN_LEASE_INVALID: steps_sha256 must be a string")
-    if steps_sha and not _HEX64_RE.fullmatch(steps_sha):
+    steps_sha = raw_steps.strip().lower()
+    if not _HEX64_RE.fullmatch(steps_sha):
         raise ValueError("CAMPAIGN_LEASE_INVALID: steps_sha256 must be 64-char lowercase hex")
-    issued_at_ms = _require_json_int(raw_lease.get("issued_at_ms", 0), "campaign_lease.issued_at_ms")
-    expires_at_ms = _require_json_int(raw_lease.get("expires_at_ms", 0), "campaign_lease.expires_at_ms")
-    wave_index = _require_json_int(raw_lease.get("wave_index", 0), "campaign_lease.wave_index")
-    max_waves = _require_json_int(raw_lease.get("max_waves", 16), "campaign_lease.max_waves")
-    max_budget = _require_json_int(raw_lease.get("max_approval_budget", 1), "campaign_lease.max_approval_budget")
-    consumed = _require_json_int(raw_lease.get("approvals_consumed", 1), "campaign_lease.approvals_consumed")
+    if env_steps_sha256 and not _safe_digest_equal(env_steps_sha256.strip().lower(), steps_sha):
+        raise ValueError("STEPS_DIGEST_MISMATCH: campaign_lease.steps_sha256 does not match envelope steps_sha256")
+    issued_at_ms = _require_json_int(raw_lease["issued_at_ms"], "campaign_lease.issued_at_ms")
+    expires_at_ms = _require_json_int(raw_lease["expires_at_ms"], "campaign_lease.expires_at_ms")
+    wave_index = _require_json_int(raw_lease["wave_index"], "campaign_lease.wave_index")
+    max_waves = _require_json_int(raw_lease["max_waves"], "campaign_lease.max_waves")
+    max_budget = _require_json_int(raw_lease["max_approval_budget"], "campaign_lease.max_approval_budget")
+    consumed = _require_json_int(raw_lease["approvals_consumed"], "campaign_lease.approvals_consumed")
     if max_budget != 1:
         raise ValueError(f"APPROVAL_BUDGET_EXCEEDED: max_approval_budget must equal 1, got {max_budget}")
     if env_phase == "INVESTIGATE":
         raise ValueError("CAMPAIGN_LEASE_INVALID: Phase 0 INVESTIGATE cannot hold a CampaignApprovalLease")
     if consumed != 1:
         raise ValueError("UNLEASED_MUTATION_FORBIDDEN: CampaignApprovalLease requires approvals_consumed == 1")
-    if str(raw_lease.get("mid_run_approval_policy") or "") != "FORBIDDEN":
+    if not isinstance(raw_lease["mid_run_approval_policy"], str) or raw_lease["mid_run_approval_policy"] != "FORBIDDEN":
         raise ValueError("APPROVAL_BUDGET_EXCEEDED: mid_run_approval_policy must be FORBIDDEN")
-    if str(raw_lease.get("post_run_approval_policy") or "") != "FORBIDDEN":
+    if not isinstance(raw_lease["post_run_approval_policy"], str) or raw_lease["post_run_approval_policy"] != "FORBIDDEN":
         raise ValueError("APPROVAL_BUDGET_EXCEEDED: post_run_approval_policy must be FORBIDDEN")
-    if str(raw_lease.get("unexpected_policy") or "") != "SKIP_AND_DEFER_TO_END_REPORT":
+    if not isinstance(raw_lease["unexpected_policy"], str) or raw_lease["unexpected_policy"] != "SKIP_AND_DEFER_TO_END_REPORT":
         raise ValueError("CAMPAIGN_LEASE_INVALID: unexpected_policy must be SKIP_AND_DEFER_TO_END_REPORT")
     if max_waves < 1 or max_waves > 64:
         raise ValueError(f"CAMPAIGN_LEASE_INVALID: max_waves ({max_waves}) out of [1, 64]")
@@ -791,14 +826,23 @@ def _validate_campaign_lease_header_stdlib(raw_lease: Any, env_phase: str) -> No
         raise ValueError(
             f"TTL_WINDOW_INVALID: CampaignApprovalLease TTL {ttl}ms outside (0, {_MAX_CAMPAIGN_LEASE_TTL_MS}]ms"
         )
+    curr_ms = int(round(time.time() * 1000)) if now_ms is None else _require_json_int(now_ms, "now_ms")
+    if curr_ms > expires_at_ms:
+        raise ValueError("TTL_EXPIRED: CampaignApprovalLease has expired")
+    if issued_at_ms > curr_ms + _MAX_FUTURE_SKEW_MS:
+        raise ValueError("CLOCK_SKEW_EXCEEDED: CampaignApprovalLease issued_at_ms exceeds +30s future clock-skew bound")
 
 
 def _decode_and_check_owner_spki(owner_pub_spki_b64: str) -> tuple[bytes, str]:
     try:
-        spki_der = _decode_strict_b64(owner_pub_spki_b64, "owner_pub_spki_b64")
+        spki_in = owner_pub_spki_b64.strip() if isinstance(owner_pub_spki_b64, str) else owner_pub_spki_b64
+        spki_der = _decode_strict_b64(spki_in, "owner_pub_spki_b64", exact_b64_len=124)
         _decode_p256_spki_der(spki_der)
     except ValueError as exc:
-        raise ValueError(f"SPKI_INVALID: {exc}") from exc
+        msg = str(exc)
+        if msg.startswith("SPKI_INVALID: "):
+            raise
+        raise ValueError(f"SPKI_INVALID: {msg}") from exc
     return spki_der, hashlib.sha256(spki_der).hexdigest()
 
 
@@ -832,8 +876,13 @@ def _verify_envelope_v2_sig_only_stdlib(
     if not got_kid or not _safe_digest_equal(expected_kid, got_kid):
         raise ValueError("KID_MISMATCH: envelope key ID does not match pinned owner SPKI")
 
-    raw_oh = envelope_dict.get("owner_hash")
-    got_owner_hash = raw_oh.strip().lower() if isinstance(raw_oh, str) else ""
+    if "owner_hash" in envelope_dict and envelope_dict["owner_hash"] is not None:
+        raw_oh = envelope_dict["owner_hash"]
+        if not isinstance(raw_oh, str):
+            raise ValueError("ENVELOPE_MALFORMED: owner_hash must be a string")
+        got_owner_hash = raw_oh.strip().lower()
+    else:
+        got_owner_hash = ""
     if expected_owner_hash:
         exp_oh = expected_owner_hash.strip().lower()
         if not got_owner_hash or not _safe_digest_equal(exp_oh, got_owner_hash):
@@ -843,6 +892,8 @@ def _verify_envelope_v2_sig_only_stdlib(
         issued_at_ms = _require_json_int(envelope_dict["issued_at_ms"], "issued_at_ms")
         expires_at_ms = _require_json_int(envelope_dict["expires_at_ms"], "expires_at_ms")
         seq = _require_json_int(envelope_dict["seq"], "seq")
+        if seq < 0:
+            raise ValueError("ENVELOPE_MALFORMED: seq must be non-negative")
         raw_task_id = envelope_dict["task_id"]
         if not isinstance(raw_task_id, str):
             raise ValueError("task_id must be a string")
@@ -851,19 +902,42 @@ def _verify_envelope_v2_sig_only_stdlib(
         if not isinstance(raw_session_id, str):
             raise ValueError("session_id must be a string")
         session_id = raw_session_id.strip()
-        raw_nonce_b64 = envelope_dict["nonce_b64"]
-        nonce_bytes = _decode_strict_b64(raw_nonce_b64, "nonce_b64")
-        nonce_b64 = raw_nonce_b64.strip()
-        iv_bytes = _decode_strict_b64(envelope_dict["iv_b64"], "iv_b64")
-        aad_bytes = _decode_strict_b64(envelope_dict["aad_b64"], "aad_b64")
-        ciphertext = _decode_strict_b64(envelope_dict["ciphertext_b64"], "ciphertext_b64")
-        tag = _decode_strict_b64(envelope_dict["tag_b64"], "tag_b64")
-        sig_der = _decode_strict_b64(envelope_dict["sig_b64"], "sig_b64")
+    except (KeyError, ValueError, TypeError) as exc:
+        msg = str(exc)
+        if msg.startswith("ENVELOPE_MALFORMED: "):
+            raise ValueError(msg) from exc
+        raise ValueError(f"ENVELOPE_MALFORMED: invalid envelope field encoding: {msg}") from exc
+
+    if not task_id:
+        raise ValueError("ENVELOPE_MALFORMED: task_id must be non-empty")
+
+    curr_ms = int(round(time.time() * 1000)) if now_ms is None else _require_json_int(now_ms, "now_ms")
+    ttl = expires_at_ms - issued_at_ms
+    if ttl <= 0 or ttl > _MAX_ENVELOPE_TTL_MS:
+        raise ValueError(
+            f"TTL_WINDOW_INVALID: envelope TTL {ttl}ms outside allowed (0, {_MAX_ENVELOPE_TTL_MS}]ms window"
+        )
+    if curr_ms > expires_at_ms:
+        raise ValueError("TTL_EXPIRED: envelope has expired")
+    if issued_at_ms > curr_ms + _MAX_FUTURE_SKEW_MS:
+        raise ValueError("CLOCK_SKEW_EXCEEDED: envelope issued_at_ms exceeds +30s future clock-skew bound")
+
+    try:
+        nonce_b64 = envelope_dict["nonce_b64"]
+        nonce_bytes = _decode_strict_b64(nonce_b64, "nonce_b64", max_b64_len=256)
+        iv_bytes = _decode_strict_b64(envelope_dict["iv_b64"], "iv_b64", exact_b64_len=16)
+        tag = _decode_strict_b64(envelope_dict["tag_b64"], "tag_b64", exact_b64_len=24)
+        aad_bytes = _decode_strict_b64(envelope_dict["aad_b64"], "aad_b64", max_b64_len=16384)
+        sig_der = _decode_strict_b64(envelope_dict["sig_b64"], "sig_b64", max_b64_len=128)
     except (KeyError, ValueError, TypeError) as exc:
         raise ValueError(f"ENVELOPE_MALFORMED: invalid envelope field encoding: {exc}") from exc
 
-    if len(nonce_bytes) < 16 or len(iv_bytes) != 12 or len(tag) != 16 or not task_id:
-        raise ValueError("ENVELOPE_MALFORMED: invalid nonce, IV, tag, or task_id length")
+    if len(nonce_bytes) < 16 or len(iv_bytes) != 12 or len(tag) != 16:
+        raise ValueError("ENVELOPE_MALFORMED: invalid nonce, IV, or tag length")
+
+    r, s = _decode_ecdsa_der_sig(sig_der)
+    if not (1 <= r < _P256_N and 1 <= s < _P256_N):
+        raise ValueError("SIGNATURE_INVALID: ECDSA signature scalars out of range")
 
     expected_aad = _build_canonical_aad_v2_stdlib(
         v=2,
@@ -880,16 +954,14 @@ def _verify_envelope_v2_sig_only_stdlib(
     if not hmac.compare_digest(expected_aad, aad_bytes):
         raise ValueError("AAD_TAMPERED: envelope header fields do not match canonical AAD")
 
-    curr_ms = int(round(time.time() * 1000)) if now_ms is None else _require_json_int(now_ms, "now_ms")
-    ttl = expires_at_ms - issued_at_ms
-    if ttl <= 0 or ttl > _MAX_ENVELOPE_TTL_MS:
-        raise ValueError(
-            f"TTL_WINDOW_INVALID: envelope TTL {ttl}ms outside allowed (0, {_MAX_ENVELOPE_TTL_MS}]ms window"
+    try:
+        ciphertext = _decode_strict_b64(
+            envelope_dict["ciphertext_b64"],
+            "ciphertext_b64",
+            max_b64_len=_MAX_CIPHERTEXT_B64_LEN,
         )
-    if curr_ms > expires_at_ms:
-        raise ValueError("TTL_EXPIRED: envelope has expired")
-    if issued_at_ms > curr_ms + _MAX_FUTURE_SKEW_MS:
-        raise ValueError("CLOCK_SKEW_EXCEEDED: envelope issued_at_ms exceeds +30s future clock-skew bound")
+    except (KeyError, ValueError, TypeError) as exc:
+        raise ValueError(f"ENVELOPE_MALFORMED: invalid envelope field encoding: {exc}") from exc
 
     transcript = _build_sig_transcript(_SIG_DOMAIN_PREFIX_V2, aad_bytes, iv_bytes, ciphertext, tag)
     if not _ecdsa_p256_verify_stdlib(spki_der, transcript, sig_der):
@@ -897,8 +969,8 @@ def _verify_envelope_v2_sig_only_stdlib(
 
     return {
         "verified": True,
-        "kid": str(envelope_dict["kid"]),
-        "task_id": str(envelope_dict["task_id"]),
+        "kid": got_kid,
+        "task_id": task_id,
         "seq": seq,
     }
 
@@ -935,8 +1007,13 @@ def _verify_envelope_v3_sig_only_stdlib(
     if not got_kid or not _safe_digest_equal(expected_kid, got_kid):
         raise ValueError("KID_MISMATCH: envelope key ID does not match pinned owner SPKI")
 
-    raw_oh = envelope_dict.get("owner_hash")
-    got_owner_hash = raw_oh.strip().lower() if isinstance(raw_oh, str) else ""
+    if "owner_hash" in envelope_dict and envelope_dict["owner_hash"] is not None:
+        raw_oh = envelope_dict["owner_hash"]
+        if not isinstance(raw_oh, str):
+            raise ValueError("ENVELOPE_MALFORMED: owner_hash must be a string")
+        got_owner_hash = raw_oh.strip().lower()
+    else:
+        got_owner_hash = ""
     if expected_owner_hash:
         exp_oh = expected_owner_hash.strip().lower()
         if not got_owner_hash or not _safe_digest_equal(exp_oh, got_owner_hash):
@@ -946,6 +1023,8 @@ def _verify_envelope_v3_sig_only_stdlib(
         issued_at_ms = _require_json_int(envelope_dict["issued_at_ms"], "issued_at_ms")
         expires_at_ms = _require_json_int(envelope_dict["expires_at_ms"], "expires_at_ms")
         seq = _require_json_int(envelope_dict["seq"], "seq")
+        if seq < 0:
+            raise ValueError("ENVELOPE_MALFORMED: seq must be non-negative")
         raw_task_id = envelope_dict["task_id"]
         if not isinstance(raw_task_id, str):
             raise ValueError("task_id must be a string")
@@ -968,28 +1047,25 @@ def _verify_envelope_v3_sig_only_stdlib(
         if not isinstance(raw_preauth, bool):
             raise ValueError("batch_preauthorized must be a boolean")
         batch_preauthorized = raw_preauth
-        raw_nonce_b64 = envelope_dict["nonce_b64"]
-        nonce_bytes = _decode_strict_b64(raw_nonce_b64, "nonce_b64")
-        nonce_b64 = raw_nonce_b64.strip()
-        iv_bytes = _decode_strict_b64(envelope_dict["iv_b64"], "iv_b64")
-        aad_bytes = _decode_strict_b64(envelope_dict["aad_b64"], "aad_b64")
-        ciphertext = _decode_strict_b64(envelope_dict["ciphertext_b64"], "ciphertext_b64")
-        tag = _decode_strict_b64(envelope_dict["tag_b64"], "tag_b64")
-        sig_der = _decode_strict_b64(envelope_dict["sig_b64"], "sig_b64")
     except (KeyError, ValueError, TypeError) as exc:
-        raise ValueError(f"ENVELOPE_MALFORMED: invalid v3 envelope field encoding: {exc}") from exc
+        msg = str(exc)
+        if msg.startswith("ENVELOPE_MALFORMED: "):
+            raise ValueError(msg) from exc
+        raise ValueError(f"ENVELOPE_MALFORMED: invalid v3 envelope field encoding: {msg}") from exc
 
     if (
-        len(nonce_bytes) < 16
-        or len(iv_bytes) != 12
-        or len(tag) != 16
-        or not task_id
+        not task_id
         or not target_nickname
         or target_slot not in VALID_DEVICE_SLOTS
         or not _HEX64_RE.fullmatch(target_dev_spki)
         or not _HEX64_RE.fullmatch(steps_sha256)
     ):
         raise ValueError("ENVELOPE_MALFORMED: invalid v3 envelope field lengths, hex digest, or slot")
+
+    if revoked_spkis is not None:
+        rev_norm = {s.strip().lower() for s in revoked_spkis if isinstance(s, str) and s.strip()}
+        if target_dev_spki in rev_norm:
+            raise ValueError("DEVICE_SPKI_REVOKED: target device SPKI has been revoked")
 
     raw_phase = envelope_dict.get("phase")
     env_phase: str | None = None
@@ -1000,9 +1076,43 @@ def _verify_envelope_v3_sig_only_stdlib(
         if env_phase not in _VALID_CAMPAIGN_PHASES:
             raise ValueError(f"ENVELOPE_MALFORMED: invalid envelope phase: {raw_phase!r}")
 
+    curr_ms = int(round(time.time() * 1000)) if now_ms is None else _require_json_int(now_ms, "now_ms")
     raw_campaign_lease = envelope_dict.get("campaign_lease")
     if raw_campaign_lease is not None:
-        _validate_campaign_lease_header_stdlib(raw_campaign_lease, env_phase or "EXECUTE_SILENTLY")
+        _validate_campaign_lease_header_stdlib(
+            raw_campaign_lease,
+            env_phase or "EXECUTE_SILENTLY",
+            env_steps_sha256=steps_sha256,
+            now_ms=curr_ms,
+        )
+
+    ttl = expires_at_ms - issued_at_ms
+    ttl_bound = _MAX_CAMPAIGN_LEASE_TTL_MS if raw_campaign_lease is not None else _MAX_ENVELOPE_TTL_MS
+    if ttl <= 0 or ttl > ttl_bound:
+        raise ValueError(
+            f"TTL_WINDOW_INVALID: envelope TTL {ttl}ms outside allowed (0, {ttl_bound}]ms window"
+        )
+    if curr_ms > expires_at_ms:
+        raise ValueError("TTL_EXPIRED: envelope has expired")
+    if issued_at_ms > curr_ms + _MAX_FUTURE_SKEW_MS:
+        raise ValueError("CLOCK_SKEW_EXCEEDED: envelope issued_at_ms exceeds +30s future clock-skew bound")
+
+    try:
+        nonce_b64 = envelope_dict["nonce_b64"]
+        nonce_bytes = _decode_strict_b64(nonce_b64, "nonce_b64", max_b64_len=256)
+        iv_bytes = _decode_strict_b64(envelope_dict["iv_b64"], "iv_b64", exact_b64_len=16)
+        tag = _decode_strict_b64(envelope_dict["tag_b64"], "tag_b64", exact_b64_len=24)
+        aad_bytes = _decode_strict_b64(envelope_dict["aad_b64"], "aad_b64", max_b64_len=16384)
+        sig_der = _decode_strict_b64(envelope_dict["sig_b64"], "sig_b64", max_b64_len=128)
+    except (KeyError, ValueError, TypeError) as exc:
+        raise ValueError(f"ENVELOPE_MALFORMED: invalid v3 envelope field encoding: {exc}") from exc
+
+    if len(nonce_bytes) < 16 or len(iv_bytes) != 12 or len(tag) != 16:
+        raise ValueError("ENVELOPE_MALFORMED: invalid nonce, IV, or tag length")
+
+    r, s = _decode_ecdsa_der_sig(sig_der)
+    if not (1 <= r < _P256_N and 1 <= s < _P256_N):
+        raise ValueError("SIGNATURE_INVALID: ECDSA signature scalars out of range")
 
     expected_aad = _build_canonical_aad_v3_stdlib(
         v=3,
@@ -1026,26 +1136,14 @@ def _verify_envelope_v3_sig_only_stdlib(
     if not hmac.compare_digest(expected_aad, aad_bytes):
         raise ValueError("AAD_TAMPERED: v3 envelope header fields do not match canonical AAD")
 
-    if revoked_spkis is not None:
-        rev_norm = {s.strip().lower() for s in revoked_spkis if isinstance(s, str) and s.strip()}
-        if target_dev_spki in rev_norm:
-            raise ValueError("DEVICE_SPKI_REVOKED: target device SPKI has been revoked")
-
-    curr_ms = int(round(time.time() * 1000)) if now_ms is None else _require_json_int(now_ms, "now_ms")
-    ttl = expires_at_ms - issued_at_ms
-    ttl_bound = (
-        _MAX_CAMPAIGN_LEASE_TTL_MS
-        if (env_phase is not None or raw_campaign_lease is not None)
-        else _MAX_ENVELOPE_TTL_MS
-    )
-    if ttl <= 0 or ttl > ttl_bound:
-        raise ValueError(
-            f"TTL_WINDOW_INVALID: envelope TTL {ttl}ms outside allowed (0, {ttl_bound}]ms window"
+    try:
+        ciphertext = _decode_strict_b64(
+            envelope_dict["ciphertext_b64"],
+            "ciphertext_b64",
+            max_b64_len=_MAX_CIPHERTEXT_B64_LEN,
         )
-    if curr_ms > expires_at_ms:
-        raise ValueError("TTL_EXPIRED: envelope has expired")
-    if issued_at_ms > curr_ms + _MAX_FUTURE_SKEW_MS:
-        raise ValueError("CLOCK_SKEW_EXCEEDED: envelope issued_at_ms exceeds +30s future clock-skew bound")
+    except (KeyError, ValueError, TypeError) as exc:
+        raise ValueError(f"ENVELOPE_MALFORMED: invalid v3 envelope field encoding: {exc}") from exc
 
     transcript = _build_sig_transcript(_SIG_DOMAIN_PREFIX_V3, aad_bytes, iv_bytes, ciphertext, tag)
     if not _ecdsa_p256_verify_stdlib(spki_der, transcript, sig_der):
@@ -1054,18 +1152,18 @@ def _verify_envelope_v3_sig_only_stdlib(
     out: dict[str, Any] = {
         "verified": True,
         "v": 3,
-        "kid": str(envelope_dict["kid"]),
-        "task_id": str(envelope_dict["task_id"]),
-        "target_nickname": str(envelope_dict["target_nickname"]),
-        "target_slot": str(envelope_dict["target_slot"]),
+        "kid": got_kid,
+        "task_id": task_id,
+        "target_nickname": target_nickname,
+        "target_slot": target_slot,
         "batch_preauthorized": batch_preauthorized,
-        "steps_sha256": str(envelope_dict["steps_sha256"]),
+        "steps_sha256": steps_sha256,
         "seq": seq,
     }
     if env_phase is not None:
         out["phase"] = env_phase
     if isinstance(raw_campaign_lease, dict):
-        out["campaign_lease"] = dict(raw_campaign_lease)
+        out["campaign_lease"] = copy.deepcopy(raw_campaign_lease)
     return out
 
 
@@ -2204,27 +2302,28 @@ def _tool_call_to_phone_payload(fn_name: str, fn_args: dict[str, Any]) -> dict[s
     return payload
 
 
-_CREDENTIAL_HEADER_NAMES: frozenset[str] = frozenset({
-    "authorization",
-    "x-goog-api-key",
-})
+class _RedirectRefusedError(urllib.error.HTTPError):
+    """Raised when an HTTP redirect violates origin, scheme, or URL hygiene rules."""
 
 
-def _url_origin(url: str) -> tuple[str, str, int | None]:
+def _url_origin(url: str) -> tuple[str, str, int]:
     parsed = urllib.parse.urlsplit(url)
     scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError(f"Unsupported URL scheme: {scheme!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("URL userinfo is forbidden")
     host = (parsed.hostname or "").lower()
+    if not host:
+        raise ValueError("URL hostname is required")
     port = parsed.port
     if port is None:
-        if scheme == "https":
-            port = 443
-        elif scheme == "http":
-            port = 80
+        port = 443 if scheme == "https" else 80
     return (scheme, host, port)
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Refuse cross-origin or HTTPS->HTTP redirects when carrying credentials."""
+    """Unconditionally refuse cross-origin, downgrade, non-HTTP(S), or userinfo redirects."""
 
     def redirect_request(
         self,
@@ -2235,28 +2334,26 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         headers: Any,
         newurl: str,
     ) -> urllib.request.Request | None:
-        has_creds = any(k.lower() in _CREDENTIAL_HEADER_NAMES for k, _ in req.header_items())
-        if has_creds:
-            resolved = urllib.parse.urljoin(req.full_url, newurl)
-            try:
-                orig = _url_origin(req.full_url)
-                dest = _url_origin(resolved)
-            except ValueError as exc:
-                raise urllib.error.HTTPError(
-                    req.full_url,
-                    code,
-                    "Refused credentialed redirect: invalid URL",
-                    headers,
-                    fp,
-                ) from exc
-            if dest[0] not in {"http", "https"} or (orig[0] == "https" and dest[0] != "https") or dest != orig:
-                raise urllib.error.HTTPError(
-                    req.full_url,
-                    code,
-                    f"Refused credentialed redirect from {orig[0]}://{orig[1]} to {dest[0]}://{dest[1]}",
-                    headers,
-                    fp,
-                )
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        try:
+            orig = _url_origin(req.full_url)
+            dest = _url_origin(resolved)
+        except ValueError as exc:
+            raise _RedirectRefusedError(
+                req.full_url,
+                code,
+                f"invalid URL ({exc})",
+                headers,
+                fp,
+            ) from exc
+        if (orig[0] == "https" and dest[0] != "https") or dest != orig:
+            raise _RedirectRefusedError(
+                req.full_url,
+                code,
+                f"origin change from {orig[0]}://{orig[1]}:{orig[2]} to {dest[0]}://{dest[1]}:{dest[2]}",
+                headers,
+                fp,
+            )
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -2268,6 +2365,7 @@ def _http_request_bytes(
     timeout_s: float = 30.0,
     max_response_bytes: int = MAX_HTTP_RESPONSE_BYTES,
 ) -> tuple[int, bytes]:
+    base_url = url.split("?", 1)[0]
     req_headers = {"User-Agent": GOOGLE_AGENT_UA, **headers}
     req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
     opener = urllib.request.build_opener(_SafeRedirectHandler())
@@ -2276,19 +2374,21 @@ def _http_request_bytes(
             data = resp.read(max_response_bytes + 1)
             if len(data) > max_response_bytes:
                 raise RuntimeError(
-                    f"HTTP response from {url.split('?', 1)[0]} exceeded {max_response_bytes} bytes"
+                    f"HTTP response from {base_url} exceeded {max_response_bytes} bytes"
                 )
             return int(resp.status), data
+    except _RedirectRefusedError as he:
+        try:
+            raise RuntimeError(f"Refused redirect on {method} {base_url}: {he.msg}") from he
+        finally:
+            he.close()
     except urllib.error.HTTPError as he:
-        err_bytes = he.read(4096) if he.fp is not None else b""
-        detail = (
-            he.reason
-            if he.reason and str(he.reason).startswith("Refused credentialed redirect")
-            else err_bytes.decode("utf-8", errors="replace")[:400]
-        )
-        raise RuntimeError(
-            f"HTTP {he.code} on {method} {url.split('?', 1)[0]}: {detail}"
-        ) from he
+        try:
+            err_bytes = he.read(4096) if he.fp is not None else b""
+        finally:
+            he.close()
+        detail = err_bytes.decode("utf-8", errors="replace")[:400]
+        raise RuntimeError(f"HTTP {he.code} on {method} {base_url}: {detail}") from he
 
 
 def _call_gemini_generate_content(
@@ -3023,7 +3123,7 @@ async def _execute_drive_task_payload(
         env_v2 = extract_chaos_envelope_v2(task_doc)
         if env_v2 is not None:
             _reject_mixed_envelope_fields(task_doc, env_v2)
-            edge_info = verify_blind_envelope_at_edge(env_v2)
+            edge_info = await asyncio.to_thread(verify_blind_envelope_at_edge, env_v2)
             env_phase = str(env_v2.get("phase") or edge_info.get("phase") or "").strip().upper()
             if env_phase == "INVESTIGATE" and (
                 bool(task_doc.get("contains_mutations", False)) or bool(env_v2.get("contains_mutations", False))
@@ -4359,7 +4459,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             if env_v2 is not None:
                 try:
                     _reject_mixed_envelope_fields(payload, env_v2)
-                    edge_meta = verify_blind_envelope_at_edge(env_v2)
+                    edge_meta = await asyncio.to_thread(verify_blind_envelope_at_edge, env_v2)
                     env_phase = str(env_v2.get("phase") or edge_meta.get("phase") or "").strip().upper()
                     if env_phase == "INVESTIGATE" and (
                         bool(payload.get("contains_mutations", False)) or bool(env_v2.get("contains_mutations", False))
@@ -4525,7 +4625,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             if env_v2 is not None:
                 try:
                     _reject_mixed_envelope_fields(body, env_v2)
-                    edge_meta = verify_blind_envelope_at_edge(env_v2)
+                    edge_meta = await asyncio.to_thread(verify_blind_envelope_at_edge, env_v2)
                     env_phase = str(env_v2.get("phase") or edge_meta.get("phase") or "").strip().upper()
                     if env_phase == "INVESTIGATE" and (
                         bool(body.get("contains_mutations", False)) or bool(env_v2.get("contains_mutations", False))

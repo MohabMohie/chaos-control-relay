@@ -15,6 +15,7 @@ import tempfile
 import threading
 import unittest
 import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -182,6 +183,68 @@ def _build_off_curve_spki_b64(valid_spki_b64: str) -> str:
     return base64.b64encode(bytes(raw)).decode("ascii")
 
 
+_B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+
+def _mutate_b64_pad_bits(b64_str: str) -> str:
+    assert b64_str.endswith("="), "expected padded base64 string"
+    idx = len(b64_str) - b64_str.count("=") - 1
+    assert idx >= 0
+    val = _B64_ALPHABET.index(b64_str[idx])
+    mutated = b64_str[:idx] + _B64_ALPHABET[val ^ 0x01] + b64_str[idx + 1 :]
+    assert mutated != b64_str
+    return mutated
+
+
+def _encode_der_int(val: int) -> bytes:
+    raw = b"\x00" if val == 0 else val.to_bytes((val.bit_length() + 7) // 8, "big")
+    if raw[0] & 0x80:
+        raw = b"\x00" + raw
+    return b"\x02" + bytes([len(raw)]) + raw
+
+
+def _encode_der_sig_b64(r: int, s: int) -> str:
+    body = _encode_der_int(r) + _encode_der_int(s)
+    return base64.b64encode(b"\x30" + bytes([len(body)]) + body).decode("ascii")
+
+
+def _recompute_aad_b64(env: dict[str, Any]) -> str:
+    if env.get("v") == 3:
+        aad_bytes = relay._build_canonical_aad_v3_stdlib(
+            v=3,
+            alg=env["alg"],
+            kid=env["kid"].strip().lower(),
+            owner_hash=env["owner_hash"].strip().lower(),
+            target_nickname=env["target_nickname"].strip().lower(),
+            target_slot=env["target_slot"].strip().lower(),
+            target_device_spki_sha256=env["target_device_spki_sha256"].strip().lower(),
+            batch_preauthorized=bool(env["batch_preauthorized"]),
+            steps_sha256=env["steps_sha256"].strip().lower(),
+            session_id=env["session_id"].strip(),
+            task_id=env["task_id"].strip(),
+            issued_at_ms=env["issued_at_ms"],
+            expires_at_ms=env["expires_at_ms"],
+            seq=env["seq"],
+            nonce_b64=env["nonce_b64"].strip(),
+            phase=env.get("phase"),
+            campaign_lease=env.get("campaign_lease"),
+        )
+    else:
+        aad_bytes = relay._build_canonical_aad_v2_stdlib(
+            v=2,
+            alg=env["alg"],
+            kid=env["kid"].strip().lower(),
+            owner_hash=env["owner_hash"].strip().lower(),
+            session_id=env["session_id"].strip(),
+            task_id=env["task_id"].strip(),
+            issued_at_ms=env["issued_at_ms"],
+            expires_at_ms=env["expires_at_ms"],
+            seq=env["seq"],
+            nonce_b64=env["nonce_b64"].strip(),
+        )
+    return base64.b64encode(aad_bytes).decode("ascii")
+
+
 class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
 
@@ -334,17 +397,100 @@ class EdgeCryptoStandaloneTests(unittest.TestCase):
         raw_sig = base64.b64decode(ENV_V2["sig_b64"].encode("ascii"), validate=True)
         cases = {
             "trailing_byte": base64.b64encode(raw_sig + b"\x00").decode("ascii"),
+            "trailing_inside_seq": base64.b64encode(b"\x30\x07\x02\x01\x01\x02\x01\x01\x00").decode("ascii"),
             "noncanonical_leading_zero": _build_noncanonical_der_sig_b64(ENV_V2["sig_b64"]),
             "overlong_int_length": _build_overlong_der_int_b64(),
             "overlong_seq_length": _build_overlong_der_seq_b64(ENV_V2["sig_b64"]),
             "indefinite_length": _build_indefinite_der_sig_b64(ENV_V2["sig_b64"]),
+            "negative_r": base64.b64encode(b"\x30\x06\x02\x01\x80\x02\x01\x01").decode("ascii"),
+            "negative_s": base64.b64encode(b"\x30\x06\x02\x01\x01\x02\x01\x80").decode("ascii"),
+            "empty_r": base64.b64encode(b"\x30\x05\x02\x00\x02\x01\x01").decode("ascii"),
+            "empty_s": base64.b64encode(b"\x30\x05\x02\x01\x01\x02\x00").decode("ascii"),
+            "wrong_seq_tag": base64.b64encode(b"\x31\x06\x02\x01\x01\x02\x01\x01").decode("ascii"),
+            "wrong_int_tag": base64.b64encode(b"\x30\x06\x03\x01\x01\x02\x01\x01").decode("ascii"),
+            "r_zero": _encode_der_sig_b64(0, 1),
+            "s_zero": _encode_der_sig_b64(1, 0),
+            "r_eq_n": _encode_der_sig_b64(relay._P256_N, 1),
+            "s_eq_n": _encode_der_sig_b64(1, relay._P256_N),
         }
+        structural_keys = (
+            "trailing_byte",
+            "trailing_inside_seq",
+            "noncanonical_leading_zero",
+            "overlong_int_length",
+            "overlong_seq_length",
+            "indefinite_length",
+            "negative_r",
+            "negative_s",
+            "empty_r",
+            "empty_s",
+            "wrong_seq_tag",
+            "wrong_int_tag",
+        )
         for label, bad_sig in cases.items():
             with self.subTest(case=label):
                 with self.assertRaises(ValueError):
                     self._verify({**_clone(ENV_V2), "sig_b64": bad_sig})
+                if label in structural_keys:
+                    with self.assertRaises(ValueError):
+                        relay._decode_ecdsa_der_sig(base64.b64decode(bad_sig.encode("ascii"), validate=True))
+
+    def test_oversized_sig_b64_rejected_before_der_ecdsa(self) -> None:
+        oversized = base64.b64encode(b"\x30" * 100).decode("ascii")
+        self.assertGreater(len(oversized), 128)
+        for base in (ENV_V2, ENV_V3):
+            with self.subTest(v=base["v"]):
+                with (
+                    mock.patch.object(relay, "_decode_ecdsa_der_sig") as der_mock,
+                    mock.patch.object(relay, "_ecdsa_p256_verify_stdlib") as ecdsa_mock,
+                ):
+                    with self.assertRaises(ValueError):
+                        self._verify({**_clone(base), "sig_b64": oversized})
+                    der_mock.assert_not_called()
+                    ecdsa_mock.assert_not_called()
+
+    def test_p256_jacobian_and_scalar_edge_cases(self) -> None:
+        p = relay._P256_P
+        g = (relay._P256_GX, relay._P256_GY)
+        neg_g = (g[0], (-g[1]) % p)
+
+        def _to_affine(pt: tuple[int, int, int]) -> tuple[int, int] | None:
+            x, y, z = pt
+            if z == 0:
+                return None
+            inv_z = pow(z, -1, p)
+            inv_z2 = (inv_z * inv_z) % p
+            inv_z3 = (inv_z2 * inv_z) % p
+            return ((x * inv_z2) % p, (y * inv_z3) % p)
+
+        doubled_via_add = _to_affine(relay._p256_jac_add(g[0], g[1], 1, g[0], g[1], 1))
+        two_g = relay._p256_scalar_mul(2, g)
+        self.assertIsNotNone(doubled_via_add)
+        self.assertEqual(doubled_via_add, two_g)
+        self.assertEqual(relay._p256_add_affine(g, g), two_g)
+        self.assertTrue(relay._p256_is_on_curve(doubled_via_add))
+
+        self.assertEqual(relay._p256_jac_add(g[0], g[1], 1, neg_g[0], neg_g[1], 1)[2], 0)
+        self.assertIsNone(relay._p256_add_affine(g, neg_g))
+
+        self.assertEqual(relay._p256_jac_double(g[0], 0, 1)[2], 0)
+        self.assertEqual(relay._p256_jac_double(g[0], g[1], 0)[2], 0)
+        self.assertEqual(relay._p256_jac_add(1, 1, 0, g[0], g[1], 1), (g[0], g[1], 1))
+        self.assertEqual(relay._p256_jac_add(g[0], g[1], 1, 1, 1, 0), (g[0], g[1], 1))
+
+        self.assertIsNone(relay._p256_scalar_mul(relay._P256_N, g))
+        self.assertIsNone(relay._p256_scalar_mul(0, g))
+        self.assertEqual(relay._p256_scalar_mul(relay._P256_N - 1, g), neg_g)
 
     def test_malformed_base64_rejected(self) -> None:
+        self.assertEqual(relay._decode_strict_b64("AA==", "test_field"), b"\x00")
+        with self.assertRaises(ValueError):
+            relay._decode_strict_b64("AB==", "test_field")
+        for bad_nl in ("A\n==", "A\r\n="):
+            with self.subTest(case="direct_newline", val=bad_nl):
+                with self.assertRaises(ValueError):
+                    relay._decode_strict_b64(bad_nl, "test_field")
+
         for field in ("sig_b64", "ciphertext_b64", "aad_b64", "iv_b64", "nonce_b64", "tag_b64"):
             orig = ENV_V2[field]
             with self.subTest(field=field, case="invalid_char"):
@@ -354,14 +500,71 @@ class EdgeCryptoStandaloneTests(unittest.TestCase):
                 bad_pad = orig.rstrip("=") if orig.endswith("=") else orig + "="
                 with self.assertRaises(ValueError):
                     self._verify({**_clone(ENV_V2), field: bad_pad})
+            with self.subTest(field=field, case="embedded_newline"):
+                with self.assertRaises(ValueError):
+                    self._verify({**_clone(ENV_V2), field: orig[:4] + "\n" + orig[5:]})
+            with self.subTest(field=field, case="embedded_crlf"):
+                with self.assertRaises(ValueError):
+                    self._verify({**_clone(ENV_V2), field: orig[:4] + "\r\n" + orig[6:]})
+
+        for field in ("sig_b64", "tag_b64"):
+            with self.subTest(field=field, case="nonzero_pad_bits"):
+                with self.assertRaises(ValueError):
+                    self._verify({**_clone(ENV_V2), field: _mutate_b64_pad_bits(ENV_V2[field])})
 
         for label, bad_spki in (
             ("invalid_char", "!" + SPKI_B64[1:]),
             ("bad_padding", SPKI_B64.rstrip("=")),
+            ("nonzero_pad_bits", _mutate_b64_pad_bits(SPKI_B64)),
+            ("embedded_newline", SPKI_B64[:4] + "\n" + SPKI_B64[5:]),
         ):
             with self.subTest(field="owner_pub_spki_b64", case=label):
                 with self.assertRaises(ValueError):
                     self._verify(_clone(ENV_V2), owner_pub_spki_b64=bad_spki)
+
+    def test_seq_ttl_owner_hash_and_phase_edge_rejections(self) -> None:
+        for base in (ENV_V2, ENV_V3):
+            neg_seq = {**_clone(base), "seq": -1}
+            neg_seq["aad_b64"] = _recompute_aad_b64(neg_seq)
+            with self.subTest(v=base["v"], case="neg_seq"):
+                with self.assertRaises(ValueError):
+                    self._verify(neg_seq)
+
+            for delta in (0, -1):
+                bad_ttl = {**_clone(base), "expires_at_ms": base["issued_at_ms"] + delta}
+                bad_ttl["aad_b64"] = _recompute_aad_b64(bad_ttl)
+                with self.subTest(v=base["v"], case=f"ttl_{delta}"):
+                    with self.assertRaisesRegex(ValueError, "TTL_WINDOW_INVALID"):
+                        self._verify(bad_ttl)
+
+            for bad_oh in (123, None):
+                for exp_oh in (OWNER_HASH, ""):
+                    with self.subTest(v=base["v"], owner_hash=bad_oh, expected=exp_oh):
+                        with self.assertRaises(ValueError):
+                            self._verify({**_clone(base), "owner_hash": bad_oh}, expected_owner_hash=exp_oh)
+
+        # v3 TTL > 300_000 without campaign_lease is rejected even with phase="INVESTIGATE".
+        desk_long = {**_clone(ENV_V3_DESK), "expires_at_ms": ENV_V3_DESK["issued_at_ms"] + 300_001}
+        desk_long["aad_b64"] = _recompute_aad_b64(desk_long)
+        with self.assertRaisesRegex(ValueError, "TTL_WINDOW_INVALID"):
+            self._verify(desk_long)
+
+        desk_no_phase_long = _clone(ENV_V3_DESK)
+        desk_no_phase_long.pop("phase", None)
+        desk_no_phase_long["expires_at_ms"] = desk_no_phase_long["issued_at_ms"] + 300_001
+        desk_no_phase_long["aad_b64"] = _recompute_aad_b64(desk_no_phase_long)
+        with self.assertRaisesRegex(ValueError, "TTL_WINDOW_INVALID"):
+            self._verify(desk_no_phase_long)
+
+        for bad_phase in ("BOGUS", "", 123):
+            with self.subTest(case="invalid_phase", phase=bad_phase):
+                with self.assertRaises(ValueError):
+                    self._verify({**_clone(ENV_V3_DESK), "phase": bad_phase})
+
+        inv_with_lease = {**_clone(ENV_V3), "phase": "INVESTIGATE"}
+        inv_with_lease["aad_b64"] = _recompute_aad_b64(inv_with_lease)
+        with self.assertRaisesRegex(ValueError, "INVESTIGATE|CAMPAIGN_LEASE_INVALID"):
+            self._verify(inv_with_lease)
 
     def test_v3_revoked_spki_and_invalid_v3_fields(self) -> None:
         target_sha = ENV_V3["target_device_spki_sha256"]
@@ -387,19 +590,77 @@ class EdgeCryptoStandaloneTests(unittest.TestCase):
 
     def test_validate_campaign_lease_header_stdlib_rejections(self) -> None:
         base_lease = _clone(ENV_V3["campaign_lease"])
-        steps_sha = ENV_V3["steps_sha256"]
+        env_steps_sha = ENV_V3["steps_sha256"]
 
-        # Baseline valid lease passes.
-        relay._validate_campaign_lease_header_stdlib(base_lease, "EXECUTE_SILENTLY")
+        # Baseline valid lease and exact TTL/skew boundaries pass.
+        relay._validate_campaign_lease_header_stdlib(
+            base_lease,
+            "EXECUTE_SILENTLY",
+            env_steps_sha256=env_steps_sha,
+            now_ms=NOW_MS,
+        )
+        relay._validate_campaign_lease_header_stdlib(
+            base_lease,
+            "EXECUTE_SILENTLY",
+            env_steps_sha256=env_steps_sha,
+            now_ms=base_lease["expires_at_ms"],
+        )
+        relay._validate_campaign_lease_header_stdlib(
+            base_lease,
+            "EXECUTE_SILENTLY",
+            env_steps_sha256=env_steps_sha,
+            now_ms=base_lease["issued_at_ms"] - 30_000,
+        )
 
         # INVESTIGATE cannot carry a campaign_lease.
         with self.assertRaises(ValueError):
-            relay._validate_campaign_lease_header_stdlib(_clone(base_lease), "INVESTIGATE")
+            relay._validate_campaign_lease_header_stdlib(
+                _clone(base_lease),
+                "INVESTIGATE",
+                env_steps_sha256=env_steps_sha,
+                now_ms=NOW_MS,
+            )
+
+        # Expired, future-skewed, and steps_sha256 mismatch rejected.
+        with self.assertRaises(ValueError):
+            relay._validate_campaign_lease_header_stdlib(
+                _clone(base_lease),
+                "EXECUTE_SILENTLY",
+                env_steps_sha256=env_steps_sha,
+                now_ms=base_lease["expires_at_ms"] + 1,
+            )
+        with self.assertRaises(ValueError):
+            relay._validate_campaign_lease_header_stdlib(
+                _clone(base_lease),
+                "EXECUTE_SILENTLY",
+                env_steps_sha256=env_steps_sha,
+                now_ms=base_lease["issued_at_ms"] - 30_001,
+            )
+        with self.assertRaises(ValueError):
+            relay._validate_campaign_lease_header_stdlib(
+                _clone(base_lease),
+                "EXECUTE_SILENTLY",
+                env_steps_sha256="f" * 64,
+                now_ms=NOW_MS,
+            )
+
+        missing_budget = _clone(base_lease)
+        missing_budget.pop("max_approval_budget")
+        missing_steps = _clone(base_lease)
+        missing_steps.pop("steps_sha256")
 
         bad_leases = {
+            "missing_budget": missing_budget,
+            "missing_steps_sha256": missing_steps,
             "budget_zero": {**_clone(base_lease), "max_approval_budget": 0},
             "budget_two": {**_clone(base_lease), "max_approval_budget": 2},
             "budget_bool": {**_clone(base_lease), "max_approval_budget": True},
+            "approvals_consumed_zero": {**_clone(base_lease), "approvals_consumed": 0},
+            "approvals_consumed_two": {**_clone(base_lease), "approvals_consumed": 2},
+            "approvals_consumed_bool": {**_clone(base_lease), "approvals_consumed": True},
+            "bad_mid_run_policy": {**_clone(base_lease), "mid_run_approval_policy": "ASK"},
+            "bad_post_run_policy": {**_clone(base_lease), "post_run_approval_policy": "ASK"},
+            "bad_unexpected_policy": {**_clone(base_lease), "unexpected_policy": "ABORT"},
             "max_waves_zero": {**_clone(base_lease), "max_waves": 0},
             "max_waves_negative": {**_clone(base_lease), "max_waves": -1},
             "max_waves_bool": {**_clone(base_lease), "max_waves": True},
@@ -412,7 +673,12 @@ class EdgeCryptoStandaloneTests(unittest.TestCase):
         for label, lease in bad_leases.items():
             with self.subTest(case=label):
                 with self.assertRaises(ValueError):
-                    relay._validate_campaign_lease_header_stdlib(lease, "EXECUTE_SILENTLY")
+                    relay._validate_campaign_lease_header_stdlib(
+                        lease,
+                        "EXECUTE_SILENTLY",
+                        env_steps_sha256=env_steps_sha,
+                        now_ms=NOW_MS,
+                    )
 
     def test_no_private_key_or_decrypt_symbols_in_relay_source(self) -> None:
         source = Path(relay.__file__).read_text(encoding="utf-8")
@@ -543,12 +809,81 @@ class EdgeCryptoHttpIntegrationTests(unittest.IsolatedAsyncioTestCase):
         finally:
             writer.close()
 
+    async def _exercise_v3_endpoint_edge_checks(
+        self,
+        route: str,
+        ws_key: bytes,
+        *,
+        register_lease: bool,
+    ) -> list[dict[str, Any]]:
+        cmds, writer = await self._connect_phone(ws_key)
+        revoked_csv = f"  {'a' * 64} , {ENV_V3['target_device_spki_sha256'].upper()} , {'B' * 64}  "
+        try:
+            if register_lease:
+                reg_code, _ = await asyncio.to_thread(
+                    _http_call,
+                    "POST",
+                    f"{self.base_url}/campaign/register-lease",
+                    {
+                        "campaign_lease": _clone(ENV_V3["campaign_lease"]),
+                        "device_id": "mobile",
+                        "session_id": ENV_V3["session_id"],
+                    },
+                )
+                self.assertEqual(reg_code, 200)
+
+            code, body = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}{route}", _clone(ENV_V3))
+            self.assertEqual(code, 200)
+            self.assertIs(body.get("ok"), True)
+            self.assertEqual(len(cmds), 1)
+            self.assertEqual(cmds[0]["task_id"], ENV_V3["task_id"])
+            self.assertEqual(cmds[0]["sig_b64"], ENV_V3["sig_b64"])
+
+            os.environ["CHAOS_REVOKED_SPKIS"] = revoked_csv
+            code, _ = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}{route}", _clone(ENV_V3))
+            self.assertEqual(code, 403)
+            self.assertEqual(len(cmds), 1)
+            os.environ.pop("CHAOS_REVOKED_SPKIS", None)
+
+            tampered = {**_clone(ENV_V3), "sig_b64": _flip_b64_bit(ENV_V3["sig_b64"])}
+            code, _ = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}{route}", tampered)
+            self.assertEqual(code, 403)
+            self.assertEqual(len(cmds), 1)
+
+            self.fake_now_ms = ENV_V3["expires_at_ms"] + 1
+            code, _ = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}{route}", _clone(ENV_V3))
+            self.assertEqual(code, 403)
+            self.assertEqual(len(cmds), 1)
+            self.fake_now_ms = NOW_MS
+
+            os.environ["CHAOS_EXPECTED_OWNER_HASH"] = "9" * 64
+            code, _ = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}{route}", _clone(ENV_V3))
+            self.assertEqual(code, 403)
+            self.assertEqual(len(cmds), 1)
+            os.environ["CHAOS_EXPECTED_OWNER_HASH"] = OWNER_HASH
+
+            os.environ["OWNER_ECDSA_SPKI_B64"] = "not-valid-spki"
+            code, _ = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}{route}", _clone(ENV_V3))
+            self.assertEqual(code, 403)
+            self.assertEqual(len(cmds), 1)
+            return cmds
+        finally:
+            writer.close()
+
     async def test_rpc_edge_verification_end_to_end(self) -> None:
         cmds = await self._exercise_endpoint_edge_checks("/rpc", b"edge-rpc-ws-key!")
         self.assertEqual(len(cmds), 1)
 
     async def test_batch_edge_verification_end_to_end(self) -> None:
         cmds = await self._exercise_endpoint_edge_checks("/batch", b"edge-batch-key!!")
+        self.assertEqual(len(cmds), 1)
+
+    async def test_rpc_v3_edge_verification_end_to_end(self) -> None:
+        cmds = await self._exercise_v3_endpoint_edge_checks("/rpc", b"edge-rpc-v3-key!", register_lease=True)
+        self.assertEqual(len(cmds), 1)
+
+    async def test_batch_v3_edge_verification_end_to_end(self) -> None:
+        cmds = await self._exercise_v3_endpoint_edge_checks("/batch", b"edge-bat-v3-key!", register_lease=False)
         self.assertEqual(len(cmds), 1)
 
     async def test_drive_task_payload_edge_verification_end_to_end(self) -> None:
@@ -584,6 +919,46 @@ class EdgeCryptoHttpIntegrationTests(unittest.IsolatedAsyncioTestCase):
         finally:
             writer.close()
 
+    async def test_drive_task_payload_v3_edge_verification_end_to_end(self) -> None:
+        cmds, writer = await self._connect_phone(b"edge-drv-v3-key!")
+        revoked_csv = f"  {'a' * 64} , {ENV_V3['target_device_spki_sha256'].upper()} , {'B' * 64}  "
+        try:
+            res = await relay._execute_drive_task_payload(self.state, "edge-drive-v3-ok", _clone(ENV_V3))
+            self.assertEqual(res["status"], "completed")
+            self.assertIs(res.get("e2ee_v2"), True)
+            self.assertEqual(len(cmds), 1)
+            self.assertEqual(cmds[0]["task_id"], ENV_V3["task_id"])
+
+            os.environ["CHAOS_REVOKED_SPKIS"] = revoked_csv
+            with self.assertRaises(ValueError):
+                await relay._execute_drive_task_payload(self.state, "edge-drive-v3-revoked", _clone(ENV_V3))
+            self.assertEqual(len(cmds), 1)
+            os.environ.pop("CHAOS_REVOKED_SPKIS", None)
+
+            tampered = {**_clone(ENV_V3), "sig_b64": _flip_b64_bit(ENV_V3["sig_b64"])}
+            with self.assertRaises(ValueError):
+                await relay._execute_drive_task_payload(self.state, "edge-drive-v3-tampered", tampered)
+            self.assertEqual(len(cmds), 1)
+
+            self.fake_now_ms = ENV_V3["expires_at_ms"] + 1
+            with self.assertRaises(ValueError):
+                await relay._execute_drive_task_payload(self.state, "edge-drive-v3-expired", _clone(ENV_V3))
+            self.assertEqual(len(cmds), 1)
+            self.fake_now_ms = NOW_MS
+
+            os.environ["CHAOS_EXPECTED_OWNER_HASH"] = "9" * 64
+            with self.assertRaises(ValueError):
+                await relay._execute_drive_task_payload(self.state, "edge-drive-v3-owner", _clone(ENV_V3))
+            self.assertEqual(len(cmds), 1)
+            os.environ["CHAOS_EXPECTED_OWNER_HASH"] = OWNER_HASH
+
+            os.environ["OWNER_ECDSA_SPKI_B64"] = "not-valid-spki"
+            with self.assertRaises(ValueError):
+                await relay._execute_drive_task_payload(self.state, "edge-drive-v3-spki", _clone(ENV_V3))
+            self.assertEqual(len(cmds), 1)
+        finally:
+            writer.close()
+
 
 class HttpRedirectHardeningTests(unittest.TestCase):
     def _start_servers(self) -> tuple[
@@ -602,6 +977,17 @@ class HttpRedirectHardeningTests(unittest.TestCase):
             def do_GET(self) -> None:
                 target_hits.append((self.path, {k.lower(): v for k, v in self.headers.items()}))
                 body = b"target-ok"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                clen = int(self.headers.get("Content-Length", "0"))
+                if clen > 0:
+                    self.rfile.read(clen)
+                target_hits.append((f"POST:{self.path}", {k.lower(): v for k, v in self.headers.items()}))
+                body = b"target-post-ok"
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -626,7 +1012,52 @@ class HttpRedirectHardeningTests(unittest.TestCase):
                     self.send_header("Location", f"http://127.0.0.1:{port_a}/ok")
                     self.end_headers()
                     return
+                unsafe_map = {
+                    "/bad-file": "file:///etc/passwd",
+                    "/bad-ftp": f"ftp://127.0.0.1:{port_b}/stolen",
+                    "/bad-userinfo": f"http://u@127.0.0.1:{port_b}/stolen",
+                    "/bad-url": "http://127.0.0.1:99999/bad",
+                }
+                if self.path in unsafe_map:
+                    self.send_response(302)
+                    self.send_header("Location", unsafe_map[self.path])
+                    self.end_headers()
+                    return
+                if self.path == "/spoof-500-cred":
+                    body = b"upstream-cred-body"
+                    self.send_response(500, "Refused credentialed redirect")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/spoof-500-plain":
+                    body = b"upstream-plain-body"
+                    self.send_response(500, "Refused redirect")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 body = b"same-ok"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                clen = int(self.headers.get("Content-Length", "0"))
+                if clen > 0:
+                    self.rfile.read(clen)
+                if self.path == "/post-302":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{port_b}/stolen")
+                    self.end_headers()
+                    return
+                if self.path == "/post-307":
+                    self.send_response(307)
+                    self.send_header("Location", f"http://127.0.0.1:{port_b}/stolen")
+                    self.end_headers()
+                    return
+                body = b"post-ok"
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -681,6 +1112,77 @@ class HttpRedirectHardeningTests(unittest.TestCase):
         finally:
             self._stop_server(srv_a, thread_a)
             self._stop_server(srv_b, thread_b)
+
+    def test_post_body_redirect_refused_without_auth_header(self) -> None:
+        srv_a, thread_a, srv_b, thread_b, target_hits = self._start_servers()
+        try:
+            port_a = srv_a.server_address[1]
+            oauth_body = b"client_secret=dummy-secret&refresh_token=dummy-refresh"
+            headers = {"Content-Type": "application/x-www-form-urlencoded"}
+            for path in ("/post-302", "/post-307"):
+                with self.subTest(path=path):
+                    with self.assertRaises((RuntimeError, urllib.error.HTTPError)):
+                        relay._http_request_bytes("POST", f"http://127.0.0.1:{port_a}{path}", headers, body=oauth_body)
+            self.assertEqual(target_hits, [])
+        finally:
+            self._stop_server(srv_a, thread_a)
+            self._stop_server(srv_b, thread_b)
+
+    def test_unsafe_redirect_targets_refused(self) -> None:
+        srv_a, thread_a, srv_b, thread_b, target_hits = self._start_servers()
+        try:
+            port_a = srv_a.server_address[1]
+            for path in ("/bad-file", "/bad-ftp", "/bad-userinfo", "/bad-url"):
+                for hdrs in ({"Authorization": "Bearer secret-token"}, {}):
+                    with self.subTest(path=path, has_auth=bool(hdrs)):
+                        with self.assertRaises((RuntimeError, urllib.error.HTTPError)):
+                            relay._http_request_bytes("GET", f"http://127.0.0.1:{port_a}{path}", hdrs)
+            self.assertEqual(target_hits, [])
+        finally:
+            self._stop_server(srv_a, thread_a)
+            self._stop_server(srv_b, thread_b)
+
+        handler = relay._SafeRedirectHandler()
+        direct_cases = (
+            ("https_to_http_auth", "https://example.com/a", {"Authorization": "Bearer x"}, "http://example.com/a"),
+            ("https_to_http_noauth", "https://example.com/a", {}, "http://example.com/a"),
+            ("file_scheme", "https://example.com/a", {"Authorization": "Bearer x"}, "file:///etc/passwd"),
+            ("ftp_scheme", "https://example.com/a", {}, "ftp://example.com/x"),
+            ("userinfo", "http://example.com/a", {}, "http://u@example.com/x"),
+            ("invalid_url", "https://example.com/a", {"Authorization": "Bearer x"}, "http://example.com:99999/x"),
+        )
+        for label, orig_url, hdrs, new_url in direct_cases:
+            with self.subTest(case=label):
+                req = urllib.request.Request(orig_url, headers=hdrs, method="GET")
+                with self.assertRaises((RuntimeError, urllib.error.HTTPError, ValueError)):
+                    handler.redirect_request(req, None, 302, "Found", {}, new_url)
+
+    def test_upstream_http_500_does_not_spoof_refused_redirect(self) -> None:
+        srv_a, thread_a, srv_b, thread_b, target_hits = self._start_servers()
+        try:
+            port_a = srv_a.server_address[1]
+            for path, sentinel in (
+                ("/spoof-500-cred", "upstream-cred-body"),
+                ("/spoof-500-plain", "upstream-plain-body"),
+            ):
+                with self.subTest(path=path):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        relay._http_request_bytes("GET", f"http://127.0.0.1:{port_a}{path}", {})
+                    msg = str(ctx.exception)
+                    self.assertIn("HTTP 500", msg)
+                    self.assertIn(sentinel, msg)
+            self.assertEqual(target_hits, [])
+        finally:
+            self._stop_server(srv_a, thread_a)
+            self._stop_server(srv_b, thread_b)
+
+    def test_url_origin_uppercase_and_default_ports(self) -> None:
+        self.assertEqual(relay._url_origin("HTTP://EXAMPLE.COM:80/a"), ("http", "example.com", 80))
+        self.assertEqual(relay._url_origin("http://example.com/b"), ("http", "example.com", 80))
+        self.assertEqual(relay._url_origin("HTTPS://API.EXAMPLE.COM:443/x"), ("https", "api.example.com", 443))
+        self.assertEqual(relay._url_origin("https://api.example.com/y"), ("https", "api.example.com", 443))
+        self.assertNotEqual(relay._url_origin("https://example.com/a"), relay._url_origin("http://example.com/a"))
+        self.assertNotEqual(relay._url_origin("https://example.com:8443/a"), relay._url_origin("https://example.com/a"))
 
 
 if __name__ == "__main__":
