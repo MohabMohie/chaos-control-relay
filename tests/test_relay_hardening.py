@@ -730,6 +730,203 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(norm_res, {"ok": False, "error": "invalid result"})
         w3.close()
 
+    async def test_r2_adversarial_regressions(self) -> None:
+        # H-1: Direct & wrapped envelope mixing and Phase 0 item_groups inside env_v2 rejected
+        direct_mixed = {
+            "v": 2,
+            "alg": "ECDSA-P256+AES-256-GCM",
+            "ciphertext_b64": "AAAA",
+            "sig_b64": "BBBB",
+            "cmd": "tap",
+            "x": 10,
+            "y": 20,
+            "shell": "id",
+        }
+        with self.assertRaises(ValueError):
+            relay._reject_mixed_envelope_fields(direct_mixed, direct_mixed)
+        with self.assertRaises(ValueError):
+            relay._reject_mixed_envelope_fields({}, direct_mixed)
+        with self.assertRaises(relay.Phase0MutationForbiddenError):
+            relay._validate_phase0_relay_payload({
+                "phase": "INVESTIGATE",
+                "chaos_envelope_v2": {
+                    "v": 2,
+                    "alg": "ECDSA-P256+AES-256-GCM",
+                    "ciphertext_b64": "AAAA",
+                    "sig_b64": "BBBB",
+                    "item_groups": [{"item_id": "x", "steps": [{"cmd": "tap", "x": 1, "y": 2}]}],
+                },
+            })
+
+        # H-2: register_or_verify_wave preserves steps_sha256; read-only /rpc rejects empty steps_sha256
+        ledger = relay.CampaignLeaseLedger()
+        tap1 = [{"cmd": "tap", "x": 1, "y": 2}]
+        tap2 = [{"cmd": "tap", "x": 9, "y": 9}]
+        lease1 = _make_test_campaign_lease("r2-c1", tap1, now_ms=self.fake_now_ms)
+        ledger.register_or_verify_wave(lease1, device_id="mobile", session_id="s1", now_ms=self.fake_now_ms, source="batch")
+        lease_drift = {**lease1, "steps_sha256": relay._canonical_steps_sha256_fallback(tap2)}
+        with self.assertRaises(relay.CampaignBudgetConflictError):
+            ledger.verify_active_step_lease(lease_drift, device_id="mobile", session_id="s1", now_ms=self.fake_now_ms)
+        lease_empty_sha = {**lease1, "campaign_id": "r2-empty", "steps_sha256": ""}
+        with self.assertRaises(ValueError):
+            ledger.verify_active_step_lease(lease_empty_sha, device_id="mobile", session_id="s2", now_ms=self.fake_now_ms)
+
+        # H-3: verify_active_step_lease enforces session lock on existing campaign; session_id conflict rejected
+        la = _make_test_campaign_lease("r2-a", tap1, now_ms=self.fake_now_ms)
+        lb = _make_test_campaign_lease("r2-b", tap1, now_ms=self.fake_now_ms)
+        ledger.register_or_verify_wave(la, device_id="mobile", session_id="sa", now_ms=self.fake_now_ms)
+        ledger.register_or_verify_wave(lb, device_id="mobile", session_id="sb", now_ms=self.fake_now_ms)
+        with self.assertRaises(relay.CampaignBudgetConflictError):
+            ledger.verify_active_step_lease(lb, device_id="mobile", session_id="sa", now_ms=self.fake_now_ms)
+        with self.assertRaises(ValueError):
+            relay._resolve_envelope_session_id({"session_id": "s1"}, {"session_id": "s2"})
+
+        # L-1: Mismatched expires_at_ms on subsequent wave rejected
+        with self.assertRaises(relay.CampaignBudgetConflictError):
+            ledger.register_or_verify_wave({**la, "wave_index": 1, "expires_at_ms": la["expires_at_ms"] + 5000}, device_id="mobile", now_ms=self.fake_now_ms)
+
+        # M-4: String "false" fails composer_empty / input_empty preconditions
+        ok_c, _, _, _ = relay._evaluate_item_preconditions_fallback({"expect_empty_composer": True}, {"composer_empty": "false"})
+        ok_i, _, _, _ = relay._evaluate_item_preconditions_fallback({"expect_empty_input": True}, {"input_empty": "false"})
+        self.assertFalse(ok_c)
+        self.assertFalse(ok_i)
+
+        # M-5: _writer_locks is WeakKeyDictionary and refuses closing writers
+        import weakref
+        self.assertIsInstance(self.state._writer_locks, weakref.WeakKeyDictionary)
+
+        # M-7 & M-8: /goal rejects unbound campaign_lease; leased /rpc & /batch reject forbidden keys
+        c_goal_unbound, b_gu = await asyncio.to_thread(
+            _http_call,
+            "POST",
+            f"{self.base_url}/goal",
+            {"goal": "arbitrary goal", "phase": "EXECUTE_SILENTLY", "campaign_lease": lease1},
+        )
+        self.assertIn(c_goal_unbound, (403, 503))
+        if c_goal_unbound == 403:
+            self.assertEqual(b_gu["error_code"], "STEPS_DIGEST_MISMATCH")
+        c_forb_rpc, _ = await asyncio.to_thread(
+            _http_call,
+            "POST",
+            f"{self.base_url}/rpc",
+            {"cmd": "ping", "shell": "id"},
+        )
+        self.assertEqual(c_forb_rpc, 403)
+        c_forb_batch, _ = await asyncio.to_thread(
+            _http_call,
+            "POST",
+            f"{self.base_url}/batch",
+            {"steps": [{"cmd": "ping", "shell": "id"}], "campaign_lease": _make_test_campaign_lease("fs", [{"cmd": "ping", "shell": "id"}], now_ms=self.fake_now_ms)},
+        )
+        self.assertEqual(c_forb_batch, 403)
+
+        # M-2: Drive blind E2EE wave 0 succeeds after /campaign/register-lease
+        env_lease = _make_test_campaign_lease("r2-drive-env", tap1, now_ms=self.fake_now_ms)
+        self.state.campaign_ledger.register_or_verify_wave(env_lease, device_id="mobile", now_ms=self.fake_now_ms, source="endpoint")
+        cmds: list[dict[str, Any]] = []
+        r1, w1 = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=b"r2-live-ws-key-1")
+        self._spawn_phone_echo(r1, w1, cmds)
+        await _wait_until(self.state.is_mobile_online)
+        d_env = await relay._execute_drive_task_payload(
+            self.state,
+            "d-env-1",
+            {
+                "v": 2,
+                "alg": "ECDSA-P256+AES-256-GCM",
+                "ciphertext_b64": "AAAA",
+                "sig_b64": "BBBB",
+                "campaign_lease": env_lease,
+            },
+        )
+        self.assertEqual(d_env["status"], "completed")
+
+        # M-3: Drive item_groups pre-validates before consuming wave 0
+        bad_ig_lease = _make_test_campaign_lease("r2-bad-ig", [{"item_id": "x", "steps": [{"cmd": "ping", "shell": "id"}]}], now_ms=self.fake_now_ms)
+        d_ig = await relay._execute_drive_task_payload(
+            self.state,
+            "d-bad-ig",
+            {"item_groups": [{"item_id": "x", "steps": [{"cmd": "ping", "shell": "id"}]}], "campaign_lease": bad_ig_lease},
+        )
+        self.assertEqual(d_ig["error_code"], "PHASE0_MUTATION_FORBIDDEN")
+        self.assertFalse(self.state.campaign_ledger.has_active_lease("r2-bad-ig"))
+
+        # M-7 live check: unbound goal lease returns 403 STEPS_DIGEST_MISMATCH even when Gemini configured
+        os.environ["GEMINI_API_KEY"] = "test-key"
+        c_gu_live, b_gu_live = await asyncio.to_thread(
+            _http_call,
+            "POST",
+            f"{self.base_url}/goal",
+            {"goal": "arbitrary goal", "phase": "EXECUTE_SILENTLY", "campaign_lease": lease1},
+        )
+        self.assertEqual(c_gu_live, 403)
+        self.assertEqual(b_gu_live["error_code"], "STEPS_DIGEST_MISMATCH")
+
+        # L-3: stop_bg_invoked is False when stop_bg returns ok=False
+        async def _fail_stop(_st: relay.RelayState, pl: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+            if pl.get("cmd") == "stop_bg":
+                return {"ok": False, "error": "busy"}
+            return {"ok": True}
+
+        with mock.patch.object(relay, "send_phone_action", side_effect=_fail_stop):
+            b_res = await relay.run_batch_steps(self.state, [{"cmd": "ping"}], stop_bg_on_complete=True)
+            self.assertFalse(b_res["stop_bg_invoked"])
+            ig_res = await relay._execute_campaign_item_groups_async(self.state, [], stop_bg_on_complete=True)
+            self.assertFalse(ig_res["teardown_stop_bg_verified"])
+
+        # L-5: Duplicate Content-Length and non-GET /ws rejected
+        dup_cl = (
+            b"POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            b"Content-Length: 2\r\nContent-Length: 4\r\n\r\n{}"
+        )
+        self.assertTrue((await _raw_http_send("127.0.0.1", self.port, dup_cl)).startswith(b"HTTP/1.1 400"))
+        post_ws = (
+            b"POST /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
+            b"Connection: Upgrade\r\nSec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\n\r\n"
+        )
+        self.assertTrue((await _raw_http_send("127.0.0.1", self.port, post_ws)).startswith(b"HTTP/1.1 405"))
+
+        # L-2: Offline phone fails precondition check with PRECONDITION_TREE_FAILED
+        w1.close()
+        await _wait_until(lambda: not self.state.is_mobile_online())
+        off_ig = await relay._execute_campaign_item_groups_async(
+            self.state,
+            [{"item_id": "g_off", "preconditions": {"expect_package": ""}, "steps": [{"cmd": "tap", "x": 1, "y": 2}]}],
+            stop_bg_on_complete=False,
+        )
+        self.assertEqual(off_ig["unexpected_findings"][0]["reason"], "PRECONDITION_TREE_FAILED")
+
+        # M-1: list_unclaimed_tasks_page paginates past rejected head page
+        pages = [
+            {"files": [{"id": f"bad-{i}", "name": f"task-b{i}.json", "shared": True, "ownedByMe": False} for i in range(10)], "nextPageToken": "p2"},
+            {"files": [{"id": "good-1", "name": "task-g1.json", "shared": False, "ownedByMe": True}]},
+        ]
+        page_calls: list[str] = []
+
+        def _fake_http(_m: str, url: str, *_a: Any, **_kw: Any) -> tuple[int, bytes]:
+            page_calls.append(url)
+            data = pages.pop(0)
+            return 200, json.dumps(data).encode("utf-8")
+
+        os.environ["GDRIVE_CLIENT_ID"] = "cid"
+        os.environ["GDRIVE_CLIENT_SECRET"] = "csec"
+        os.environ["GDRIVE_REFRESH_TOKEN"] = "rtok"
+        os.environ["GDRIVE_QUEUE_FOLDER_ID"] = "q-id"
+        os.environ["GDRIVE_RESULTS_FOLDER_ID"] = "r-id"
+        for i in range(10):
+            self.state._rejected_drive_files[f"bad-{i}"] = None
+        client = relay.DriveOAuthClient()
+        client._access_token = "tok"
+        client._creds_fingerprint = ("cid", "csec", "rtok")
+        client._expires_at = time.monotonic() + 300
+        with mock.patch.object(relay, "_http_request_bytes", side_effect=_fake_http):
+            p1, tok = client.list_unclaimed_tasks_page("tok", "q-id")
+            self.assertEqual(len(p1), 10)
+            self.assertEqual(tok, "p2")
+            p2, tok2 = client.list_unclaimed_tasks_page("tok", "q-id", tok)
+            self.assertEqual(p2[0]["id"], "good-1")
+            self.assertIsNone(tok2)
+        self.assertTrue(any("pageToken=p2" in u for u in page_calls))
+
 
 if __name__ == "__main__":
     unittest.main()
