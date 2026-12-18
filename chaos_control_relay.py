@@ -37,6 +37,7 @@ import ssl
 import struct
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -1303,6 +1304,17 @@ def _max_campaign_leases() -> int:
     return max(16, min(4096, val))
 
 
+def _max_active_connections() -> int:
+    raw = os.environ.get("CHAOS_MAX_ACTIVE_CONNECTIONS", "").strip()
+    if not raw:
+        return 128
+    try:
+        val = int(raw)
+    except ValueError:
+        return 128
+    return max(8, min(1024, val))
+
+
 def _safe_digest_equal(a: str, b: str) -> bool:
     return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
@@ -2106,6 +2118,16 @@ class RelayState:
         self.campaign_ledger = CampaignLeaseLedger()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._rejected_drive_files: dict[str, None] = {}
+        self._state_save_lock = threading.Lock()
+        self._state_seq_lock = threading.Lock()
+        self._state_save_async_lock = asyncio.Lock()
+        self._drive_sync_lock = asyncio.Lock()
+        self._drive_sync_dirty = False
+        self._state_save_seq: int = 0
+        self._state_written_seq: int = 0
+        self._drive_client = DriveOAuthClient()
+        self._active_connections: int = 0
+        self._max_connections: int = _max_active_connections()
         self._clock_ms: Callable[[], int] = clock_ms or (lambda: int(round(time.time() * 1000)))
         self.devices_state_path: Path = (
             Path(devices_state_path) if devices_state_path is not None else _default_devices_state_path()
@@ -2223,36 +2245,60 @@ class RelayState:
 
         return [mob_entry, desk_entry]
 
-    def save_devices_state(self) -> None:
-        tmp_path: Path | None = None
-        try:
-            self.devices_state_path.parent.mkdir(parents=True, exist_ok=True)
+    def _snapshot_devices_state_bytes(self) -> tuple[int, bytes]:
+        with self._state_seq_lock:
+            self._state_save_seq += 1
+            seq = self._state_save_seq
             doc = {
                 "schema": "chaos-relay-devices-state/v1.3",
                 "updated_at_ms": self.now_ms(),
                 "devices": self.devices,
             }
             raw = (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
-            fd, tmp_name = tempfile.mkstemp(
-                dir=str(self.devices_state_path.parent),
-                prefix=".chaos_devices_state.",
-                suffix=".tmp",
-            )
-            tmp_path = Path(tmp_name)
-            with os.fdopen(fd, "wb") as f:
-                f.write(raw)
-                f.flush()
-                os.fsync(f.fileno())
-            os.chmod(tmp_path, 0o600)
-            os.replace(tmp_path, self.devices_state_path)
-            tmp_path = None
-        except Exception as exc:
-            if tmp_path is not None:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            print(f"[devices_state] save warning: {exc}", file=sys.stderr, flush=True)
+            return seq, raw
+
+    def _write_devices_state_bytes(self, seq: int, raw: bytes) -> None:
+        tmp_path: Path | None = None
+        with self._state_save_lock:
+            if seq <= self._state_written_seq:
+                return
+            try:
+                self.devices_state_path.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp_name = tempfile.mkstemp(
+                    dir=str(self.devices_state_path.parent),
+                    prefix=".chaos_devices_state.",
+                    suffix=".tmp",
+                )
+                tmp_path = Path(tmp_name)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(raw)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.chmod(tmp_path, 0o600)
+                os.replace(tmp_path, self.devices_state_path)
+                tmp_path = None
+                self._state_written_seq = seq
+            except Exception as exc:
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                print(f"[devices_state] save warning: {exc}", file=sys.stderr, flush=True)
+
+    async def _flush_devices_state_bytes_async(self, seq: int, raw: bytes) -> None:
+        async with self._state_save_async_lock:
+            if seq <= self._state_written_seq:
+                return
+            await asyncio.to_thread(self._write_devices_state_bytes, seq, raw)
+
+    def save_devices_state(self) -> None:
+        seq, raw = self._snapshot_devices_state_bytes()
+        self._write_devices_state_bytes(seq, raw)
+
+    async def save_devices_state_async(self) -> None:
+        seq, raw = self._snapshot_devices_state_bytes()
+        await self._flush_devices_state_bytes_async(seq, raw)
 
     def _load_devices_state(self) -> None:
         try:
@@ -2306,6 +2352,42 @@ async def _ws_send_frame(writer: asyncio.StreamWriter, opcode: int, payload: byt
     await writer.drain()
 
 
+def _unmask_ws_payload(data: bytes, mask: bytes, chunk_size: int = 262_144) -> bytes:
+    if len(mask) != 4:
+        raise ValueError("WebSocket mask must be 4 bytes")
+    if chunk_size <= 0 or (chunk_size % 4) != 0:
+        raise ValueError("chunk_size must be a positive multiple of 4")
+    n = len(data)
+    if n == 0:
+        return b""
+    out = bytearray(n)
+    mv_in = memoryview(data)
+    mv_out = memoryview(out)
+    full_reps = min(n, chunk_size) // 4
+    full_span = full_reps * 4
+    full_mask_int = int.from_bytes(mask * full_reps, "big") if full_reps > 0 else 0
+    offset = 0
+    while offset < n:
+        end = min(n, offset + chunk_size)
+        span = end - offset
+        if span == full_span:
+            val = int.from_bytes(mv_in[offset:end], "big") ^ full_mask_int
+            mv_out[offset:end] = val.to_bytes(span, "big")
+            offset = end
+        else:
+            full_words = span // 4
+            if full_words > 0:
+                w_end = offset + full_words * 4
+                w_mask = int.from_bytes(mask * full_words, "big")
+                val = int.from_bytes(mv_in[offset:w_end], "big") ^ w_mask
+                mv_out[offset:w_end] = val.to_bytes(full_words * 4, "big")
+                offset = w_end
+            for i in range(offset, end):
+                mv_out[i] = mv_in[i] ^ mask[i & 3]
+            break
+    return bytes(out)
+
+
 async def _ws_read_frame(
     reader: asyncio.StreamReader,
     max_payload_bytes: int = MAX_MESSAGE_BYTES,
@@ -2326,11 +2408,10 @@ async def _ws_read_frame(
     if length > max_payload_bytes:
         raise ValueError("Frame too large")
     mask = await reader.readexactly(4) if masked else b""
-    data = bytearray(await reader.readexactly(length))
+    raw_data = await reader.readexactly(length)
     if masked:
-        for i in range(length):
-            data[i] ^= mask[i & 3]
-    return fin, opcode, bytes(data)
+        return fin, opcode, _unmask_ws_payload(raw_data, mask)
+    return fin, opcode, raw_data
 
 
 async def _send_ws_frames_locked(
@@ -2499,10 +2580,10 @@ async def send_phone_action(
 def _redact_large_fields(res: dict[str, Any]) -> dict[str, Any]:
     if "jpeg_base64" not in res:
         return res
-    copy = dict(res)
-    b64 = str(copy.get("jpeg_base64", ""))
-    copy["jpeg_base64"] = f"<omitted {len(b64)} base64 chars>"
-    return copy
+    redacted = dict(res)
+    b64 = str(redacted.get("jpeg_base64", ""))
+    redacted["jpeg_base64"] = f"<omitted {len(b64)} base64 chars>"
+    return redacted
 
 
 async def run_batch_steps(
@@ -2912,15 +2993,16 @@ async def run_goal_loop(
                                 }
                         steps_executed += 1
                         phone_res = await send_phone_action(state, rpc_payload, timeout_s=20.0)
+                        redacted_res = _redact_large_fields(phone_res)
                         trace.append({
                             "tool": fn_name,
                             "args": fn_args,
-                            "result": _redact_large_fields(phone_res),
+                            "result": redacted_res,
                         })
                         fn_responses.append({
                             "functionResponse": {
                                 "name": fn_name,
-                                "response": phone_res,
+                                "response": redacted_res,
                             }
                         })
                     else:
@@ -2945,8 +3027,11 @@ async def run_goal_loop(
             }
         finally:
             if stop_bg_on_complete and not halted_for_confirmation and state.phone_writer is not None:
-                stop_res = await send_phone_action(state, {"cmd": "stop_bg"}, timeout_s=10.0)
-                stop_bg_invoked = isinstance(stop_res, dict) and stop_res.get("ok") is True
+                try:
+                    stop_res = await send_phone_action(state, {"cmd": "stop_bg"}, timeout_s=10.0)
+                    stop_bg_invoked = isinstance(stop_res, dict) and stop_res.get("ok") is True
+                except Exception:
+                    pass
                 trace.append({"tool": "stop_bg", "auto_cleanup": stop_bg_invoked})
     finally:
         state.active_runs = max(0, state.active_runs - 1)
@@ -2967,6 +3052,7 @@ class DriveOAuthClient:
         self._access_token: str | None = None
         self._expires_at: float = 0.0
         self._creds_fingerprint: tuple[str, str, str] | None = None
+        self._oauth_lock = threading.Lock()
 
     def _resolve_urls(self) -> tuple[str, str, str]:
         t_url = (
@@ -2988,38 +3074,39 @@ class DriveOAuthClient:
 
     def get_access_token(self, client_id: str, client_secret: str, refresh_token: str) -> str:
         fp = (client_id, client_secret, refresh_token)
-        now = time.monotonic()
-        if self._access_token and self._creds_fingerprint == fp and now < self._expires_at:
-            return self._access_token
+        with self._oauth_lock:
+            now = time.monotonic()
+            if self._access_token and self._creds_fingerprint == fp and now < self._expires_at:
+                return self._access_token
 
-        token_url, _, _ = self._resolve_urls()
-        form = urllib.parse.urlencode({
-            "client_id": client_id,
-            "client_secret": client_secret,
-            "refresh_token": refresh_token,
-            "grant_type": "refresh_token",
-        }).encode("utf-8")
-        _, raw = _http_request_bytes(
-            "POST",
-            token_url,
-            headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
-            body=form,
-            timeout_s=20.0,
-        )
-        data = json.loads(raw.decode("utf-8"))
-        token = str(data.get("access_token", "")).strip()
-        if not token:
-            raise RuntimeError("OAuth2 token refresh response did not contain access_token.")
-        try:
-            expires_in = float(data.get("expires_in", 3600))
-        except (TypeError, ValueError):
-            expires_in = 3600.0
-        if not math.isfinite(expires_in):
-            expires_in = 3600.0
-        self._access_token = token
-        self._creds_fingerprint = fp
-        self._expires_at = time.monotonic() + max(0.0, expires_in - 60.0)
-        return token
+            token_url, _, _ = self._resolve_urls()
+            form = urllib.parse.urlencode({
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "refresh_token": refresh_token,
+                "grant_type": "refresh_token",
+            }).encode("utf-8")
+            _, raw = _http_request_bytes(
+                "POST",
+                token_url,
+                headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+                body=form,
+                timeout_s=20.0,
+            )
+            data = json.loads(raw.decode("utf-8"))
+            token = str(data.get("access_token", "")).strip()
+            if not token:
+                raise RuntimeError("OAuth2 token refresh response did not contain access_token.")
+            try:
+                expires_in = float(data.get("expires_in", 3600))
+            except (TypeError, ValueError):
+                expires_in = 3600.0
+            if not math.isfinite(expires_in):
+                expires_in = 3600.0
+            self._access_token = token
+            self._creds_fingerprint = fp
+            self._expires_at = time.monotonic() + max(0.0, expires_in - 60.0)
+            return token
 
     def list_unclaimed_tasks_page(
         self,
@@ -3523,7 +3610,7 @@ async def _execute_drive_task_payload(
                     return {
                         "task_id": task_id,
                         "status": "error",
-                        "error_code": getattr(exc, "code", "APPROVAL_BUDGET_EXCEEDED"),
+                        "error_code": getattr(exc, "code", _lease_err_code(str(exc))),
                         "summary": str(exc),
                         "steps_executed": 0,
                         "approvals_during_execution": 0,
@@ -3707,6 +3794,18 @@ async def _execute_drive_task_payload(
                         "approvals_after_execution": 0,
                         "completed_at": datetime.now(timezone.utc).isoformat(),
                     }
+                try:
+                    _opt_strict_bool(s, "continue_on_error", False)
+                except ValueError as exc:
+                    return {
+                        "task_id": task_id,
+                        "status": "error",
+                        "summary": f"Invalid steps[{s_idx}].continue_on_error: {exc}",
+                        "steps_executed": 0,
+                        "approvals_during_execution": 0,
+                        "approvals_after_execution": 0,
+                        "completed_at": datetime.now(timezone.utc).isoformat(),
+                    }
         if (
             not isinstance(lease_doc, dict)
             and any(_is_mutating_rpc_payload(s, slot="mobile") for s in steps if isinstance(s, dict))
@@ -3722,6 +3821,27 @@ async def _execute_drive_task_payload(
                 "completed_at": datetime.now(timezone.utc).isoformat(),
             }
         goal = str(task_doc.get("goal") or "").strip()
+        try:
+            max_steps = _require_strict_int(task_doc.get("max_steps", 15), "max_steps")
+        except ValueError as exc:
+            return {
+                "task_id": task_id,
+                "status": "error",
+                "summary": f"Invalid max_steps: {exc}",
+                "steps_executed": 0,
+                "output": None,
+                "completed_at": datetime.now(timezone.utc).isoformat(),
+            }
+        gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        if goal and not steps and not gemini_key:
+            return {
+                "task_id": task_id,
+                "status": "error",
+                "summary": "Task specifies 'goal', but GEMINI_API_KEY is not configured on relay.",
+                "steps_executed": 0,
+                "output": {},
+                "completed_at": datetime.now(timezone.utc).isoformat(),
+            }
         goal_preauth = False
         if isinstance(lease_doc, dict):
             try:
@@ -3750,19 +3870,7 @@ async def _execute_drive_task_payload(
                     "approvals_after_execution": 0,
                     "completed_at": datetime.now(timezone.utc).isoformat(),
                 }
-        try:
-            max_steps = _require_strict_int(task_doc.get("max_steps", 15), "max_steps")
-        except ValueError as exc:
-            return {
-                "task_id": task_id,
-                "status": "error",
-                "summary": f"Invalid max_steps: {exc}",
-                "steps_executed": 0,
-                "output": None,
-                "completed_at": datetime.now(timezone.utc).isoformat(),
-            }
         stop_bg = stop_bg_opt
-        gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
 
         total_steps = 0
         status = "completed"
@@ -3849,6 +3957,14 @@ def _drive_credentials() -> tuple[str, str, str] | None:
     return None
 
 
+def _is_eligible_drive_file(f: Any, rejected: dict[str, None]) -> bool:
+    if not isinstance(f, dict):
+        return False
+    file_id = str(f.get("id") or "").strip()
+    file_name = str(f.get("name") or "").strip()
+    return bool(file_id and file_name and "DONE_" not in file_name and file_id not in rejected)
+
+
 async def _sync_devices_registry_to_drive(state: RelayState) -> None:
     creds = _drive_credentials()
     if creds is None:
@@ -3856,19 +3972,40 @@ async def _sync_devices_registry_to_drive(state: RelayState) -> None:
     folder_id = os.environ.get("GDRIVE_RESULTS_FOLDER_ID", "").strip() or DEFAULT_GDRIVE_RESULTS_FOLDER_ID
     if not folder_id or folder_id.startswith("REPLACE_WITH_"):
         return
-    try:
-        client = DriveOAuthClient()
-        token = await asyncio.to_thread(client.get_access_token, *creds)
-        now_ms = state.now_ms()
-        payload = {
-            "schema": "chaos-devices-registry/v1.3",
-            "relay_version": RELAY_VERSION,
-            "updated_at_ms": now_ms,
-            "devices": state.snapshot_devices(now_ms=now_ms),
-        }
-        await asyncio.to_thread(client.upsert_devices_registry, token, folder_id, payload)
-    except Exception as exc:
-        print(f"[devices_drive_sync] warning: {exc}", file=sys.stderr, flush=True)
+    state._drive_sync_dirty = True
+    if state._drive_sync_lock.locked():
+        return
+    async with state._drive_sync_lock:
+        while state._drive_sync_dirty:
+            state._drive_sync_dirty = False
+            creds = _drive_credentials()
+            if creds is None:
+                return
+            folder_id = os.environ.get("GDRIVE_RESULTS_FOLDER_ID", "").strip() or DEFAULT_GDRIVE_RESULTS_FOLDER_ID
+            if not folder_id or folder_id.startswith("REPLACE_WITH_"):
+                return
+            try:
+                client = state._drive_client
+                token = await asyncio.to_thread(client.get_access_token, *creds)
+                now_ms = state.now_ms()
+                payload = {
+                    "schema": "chaos-devices-registry/v1.3",
+                    "relay_version": RELAY_VERSION,
+                    "updated_at_ms": now_ms,
+                    "devices": state.snapshot_devices(now_ms=now_ms),
+                }
+                await asyncio.to_thread(client.upsert_devices_registry, token, folder_id, payload)
+            except Exception as exc:
+                print(f"[devices_drive_sync] warning: {exc}", file=sys.stderr, flush=True)
+
+
+def _schedule_drive_registry_sync(state: RelayState) -> None:
+    if _drive_credentials() is None:
+        return
+    state._drive_sync_dirty = True
+    if state._drive_sync_lock.locked():
+        return
+    _track_bg_task(state, asyncio.create_task(_sync_devices_registry_to_drive(state)))
 
 
 async def process_drive_queue_once(
@@ -3882,7 +4019,7 @@ async def process_drive_queue_once(
     if creds is None:
         return 0
 
-    client = drive_client or DriveOAuthClient()
+    client = drive_client or state._drive_client
     queue_folder_id = (
         os.environ.get("GDRIVE_QUEUE_FOLDER_ID", "").strip() or DEFAULT_GDRIVE_QUEUE_FOLDER_ID
     )
@@ -3899,10 +4036,13 @@ async def process_drive_queue_once(
     expected_owner_hash = os.environ.get("CHAOS_EXPECTED_OWNER_HASH", "").strip()
 
     access_token = await asyncio.to_thread(client.get_access_token, *creds)
-    if drive_client is None and hasattr(client, "list_unclaimed_tasks_page"):
+    if hasattr(client, "list_unclaimed_tasks_page"):
         files: list[dict[str, Any]] = []
         page_token: str | None = None
+        seen_tokens: set[str] = set()
         for _ in range(10):
+            if page_token is not None:
+                seen_tokens.add(page_token)
             page_files, page_token = await asyncio.to_thread(
                 client.list_unclaimed_tasks_page,
                 access_token,
@@ -3910,9 +4050,10 @@ async def process_drive_queue_once(
                 page_token,
             )
             files.extend(page_files)
-            if not page_token or any(
-                str(f.get("id") or "").strip() not in state._rejected_drive_files
-                for f in page_files
+            if (
+                not page_token
+                or page_token in seen_tokens
+                or any(_is_eligible_drive_file(f, state._rejected_drive_files) for f in page_files)
             ):
                 break
     else:
@@ -3922,6 +4063,8 @@ async def process_drive_queue_once(
     for fmeta in files:
         if not (state.is_mobile_online() or state.is_desktop_ws_online()):
             break
+        if not isinstance(fmeta, dict):
+            continue
         file_id = str(fmeta.get("id") or "").strip()
         file_name = str(fmeta.get("name") or "").strip()
         if not file_id or not file_name or "DONE_" in file_name:
@@ -3999,7 +4142,7 @@ async def process_drive_queue_once(
 
 async def drive_task_worker(state: RelayState, poll_interval_s: float = 3.0) -> None:
     """Background asyncio worker polling Google Drive queue every 3 seconds when active."""
-    client = DriveOAuthClient()
+    client = state._drive_client
     while True:
         try:
             if (state.is_mobile_online() or state.is_desktop_ws_online()) and _drive_credentials() is not None:
@@ -4147,6 +4290,7 @@ async def _handle_ws(
     )
     authed = False
     preauth_pings = 0
+    preauth_pongs = 0
     auth_deadline = time.monotonic() + WS_AUTH_TIMEOUT_S
     ws_slot = "desktop" if q_slot == "desktop" else "mobile"
     frag_buf = bytearray()
@@ -4185,6 +4329,10 @@ async def _handle_ws(
                     await _send_ws_frame_locked(state, writer, 0xA, payload)
                     continue
                 if opcode == 0xA:
+                    if not authed:
+                        preauth_pongs += 1
+                        if preauth_pongs > 2:
+                            break
                     continue
                 continue
 
@@ -4335,6 +4483,8 @@ async def _handle_ws(
 
                 rejected_disconnect = False
                 eff_nick = ""
+                pending_save: tuple[int, bytes] | None = None
+                writer_lock: asyncio.Lock | None = None
                 async with state.write_lock:
                     if state.devices[ws_slot].get("disconnected_by_user", False) and (
                         explicit_reconnect is False
@@ -4384,8 +4534,13 @@ async def _handle_ws(
                                 capabilities=caps,
                                 nickname_override=override,
                             )
-                        state.save_devices_state()
+                        pending_save = state._snapshot_devices_state_bytes()
                         authed = True
+                        writer_lock = state._writer_locks.get(writer)
+                        if writer_lock is None:
+                            writer_lock = asyncio.Lock()
+                            state._writer_locks[writer] = writer_lock
+                        await writer_lock.acquire()
                 if rejected_disconnect:
                     await _send_ws_frame_locked(
                         state,
@@ -4404,12 +4559,22 @@ async def _handle_ws(
                     except Exception:
                         pass
                     break
-                await _send_ws_frame_locked(
-                    state,
-                    writer,
-                    0x1,
-                    json.dumps({"type": "authed", "protocol": 1, "nickname": eff_nick}).encode("utf-8"),
-                )
+                try:
+                    if pending_save is not None:
+                        await state._flush_devices_state_bytes_async(*pending_save)
+                    if writer.is_closing():
+                        raise ConnectionError("WebSocket writer is closing")
+                    await asyncio.wait_for(
+                        _ws_send_frame(
+                            writer,
+                            0x1,
+                            json.dumps({"type": "authed", "protocol": 1, "nickname": eff_nick}).encode("utf-8"),
+                        ),
+                        timeout=WS_SEND_TIMEOUT_S,
+                    )
+                finally:
+                    if writer_lock is not None:
+                        writer_lock.release()
             elif mtype == "device_hello" and authed:
                 hello_slot = str(msg.get("slot") or ws_slot or "mobile").strip().lower()
                 if hello_slot not in VALID_DEVICE_SLOTS or hello_slot != ws_slot:
@@ -4439,7 +4604,7 @@ async def _handle_ws(
                 )
                 if hello_slot == "mobile" and isinstance(state.phone_meta, dict):
                     state.phone_meta["nickname"] = eff_nick
-                state.save_devices_state()
+                await state.save_devices_state_async()
             elif (
                 mtype == "rpc_result"
                 and authed
@@ -4481,6 +4646,7 @@ async def _send_http_json(
     reason: str,
     obj: dict[str, Any],
     send_body: bool = True,
+    drain_timeout_s: float = 5.0,
 ) -> None:
     body = json.dumps(obj).encode("utf-8")
     head = (
@@ -4490,8 +4656,10 @@ async def _send_http_json(
         "Connection: close\r\n\r\n"
     ).encode("ascii")
     writer.write(head + (body if send_body else b""))
-    await asyncio.wait_for(writer.drain(), timeout=5.0)
-    writer.close()
+    try:
+        await asyncio.wait_for(writer.drain(), timeout=drain_timeout_s)
+    finally:
+        writer.close()
 
 
 async def _read_http_json_body(
@@ -4619,8 +4787,9 @@ async def _handle_devices_heartbeat(
             DEFAULT_MOBILE_CAPABILITIES if slot == "mobile" else DEFAULT_DESKTOP_CAPABILITIES
         )
 
-    state.save_devices_state()
-    online = state.is_mobile_online() if slot == "mobile" else state.is_desktop_online(now_ms=now_ms)
+    await state.save_devices_state_async()
+    resp_now_ms = state.now_ms()
+    online = state.is_mobile_online() if slot == "mobile" else state.is_desktop_online(now_ms=resp_now_ms)
     await _send_http_json(
         writer,
         200,
@@ -4629,9 +4798,9 @@ async def _handle_devices_heartbeat(
             "ok": True,
             "slot": slot,
             "online": online,
-            "disconnected_by_user": False,
+            "disconnected_by_user": bool(rec.get("disconnected_by_user", False)),
             "nickname": auth_nick,
-            "server_time_ms": now_ms,
+            "server_time_ms": resp_now_ms,
         },
     )
 
@@ -4679,27 +4848,27 @@ async def _handle_devices_rename(
     if slot == "mobile" and isinstance(state.phone_meta, dict):
         state.phone_meta["nickname"] = new_nick
 
-    state.save_devices_state()
-    if _drive_credentials() is not None:
-        _track_bg_task(state, asyncio.create_task(_sync_devices_registry_to_drive(state)))
+    await state.save_devices_state_async()
+    _schedule_drive_registry_sync(state)
 
-    evt_bytes = json.dumps({
-        "event": "device_renamed",
-        "slot": slot,
-        "nickname": new_nick,
-    }).encode("utf-8")
-    seen_writers: set[int] = set()
-    for target_w in (state.phone_writer, state.desktop_writer):
-        if target_w is None or id(target_w) in seen_writers:
-            continue
-        seen_writers.add(id(target_w))
-        try:
-            await _send_ws_frame_locked(state, target_w, 0x1, evt_bytes)
-        except Exception:
+    if rec.get("nickname") == new_nick:
+        evt_bytes = json.dumps({
+            "event": "device_renamed",
+            "slot": slot,
+            "nickname": new_nick,
+        }).encode("utf-8")
+        seen_writers: set[int] = set()
+        for target_w in (state.phone_writer, state.desktop_writer):
+            if target_w is None or id(target_w) in seen_writers:
+                continue
+            seen_writers.add(id(target_w))
             try:
-                target_w.close()
+                await _send_ws_frame_locked(state, target_w, 0x1, evt_bytes)
             except Exception:
-                pass
+                try:
+                    target_w.close()
+                except Exception:
+                    pass
 
     now_ms = state.now_ms()
     await _send_http_json(
@@ -4709,7 +4878,7 @@ async def _handle_devices_rename(
         {
             "ok": True,
             "slot": slot,
-            "nickname": new_nick,
+            "nickname": str(rec.get("nickname") or new_nick),
             "relay_version": RELAY_VERSION,
             "server_time_ms": now_ms,
             "devices": state.snapshot_devices(now_ms=now_ms),
@@ -4745,9 +4914,8 @@ async def _handle_devices_disconnect(
     rec = state.devices[slot]
     if action == "reconnect":
         rec["disconnected_by_user"] = False
-        state.save_devices_state()
-        if _drive_credentials() is not None:
-            _track_bg_task(state, asyncio.create_task(_sync_devices_registry_to_drive(state)))
+        await state.save_devices_state_async()
+        _schedule_drive_registry_sync(state)
         now_ms = state.now_ms()
         await _send_http_json(
             writer,
@@ -4757,7 +4925,7 @@ async def _handle_devices_disconnect(
                 "ok": True,
                 "slot": slot,
                 "action": "reconnect",
-                "disconnected_by_user": False,
+                "disconnected_by_user": bool(rec.get("disconnected_by_user", False)),
                 "relay_version": RELAY_VERSION,
                 "server_time_ms": now_ms,
                 "devices": state.snapshot_devices(now_ms=now_ms),
@@ -4785,7 +4953,7 @@ async def _handle_devices_disconnect(
                 _fail_pending_for_writer(state, target_w, "Desktop device disconnected by user")
             _fail_pending_for_slot(state, "desktop", "Desktop device disconnected by user")
 
-    state.save_devices_state()
+    await state.save_devices_state_async()
     if target_w is not None:
         try:
             await _send_ws_frames_locked(state, target_w, [(0x1, evt_bytes), (0x8, b"")])
@@ -4796,8 +4964,7 @@ async def _handle_devices_disconnect(
         except Exception:
             pass
 
-    if _drive_credentials() is not None:
-        _track_bg_task(state, asyncio.create_task(_sync_devices_registry_to_drive(state)))
+    _schedule_drive_registry_sync(state)
 
     now_ms = state.now_ms()
     await _send_http_json(
@@ -4817,7 +4984,20 @@ async def _handle_devices_disconnect(
 
 
 async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    state._active_connections += 1
     try:
+        if state._active_connections > state._max_connections:
+            try:
+                await _send_http_json(
+                    writer,
+                    503,
+                    "Service Unavailable",
+                    {"ok": False, "error": "Server busy: active connection limit reached"},
+                    drain_timeout_s=0.25,
+                )
+            except (asyncio.TimeoutError, ConnectionError, OSError):
+                pass
+            return
         headers: dict[str, str] = {}
         header_lines = 0
         header_bytes = 0
@@ -5839,10 +6019,13 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
 
         await _send_http_json(writer, 404, "Not Found", {"ok": False, "error": "Not found"})
     except Exception:
+        pass
+    finally:
         try:
             writer.close()
         except Exception:
             pass
+        state._active_connections = max(0, state._active_connections - 1)
 
 
 async def _shutdown_relay_state(state: RelayState) -> None:
