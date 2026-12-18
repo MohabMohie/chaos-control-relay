@@ -68,7 +68,13 @@ def extract_drive_env_from_rclone(
     except json.JSONDecodeError as exc:
         raise ValueError(f"Remote [{chosen}] has malformed JSON in 'token': {exc}") from exc
 
-    refresh_token = str(token_obj.get("refresh_token") or "").strip()
+    if not isinstance(token_obj, dict):
+        raise ValueError(f"Remote [{chosen}] 'token' JSON must be an object.")
+
+    raw_refresh = token_obj.get("refresh_token")
+    if not isinstance(raw_refresh, str):
+        raise ValueError(f"Remote [{chosen}] token JSON does not contain a string 'refresh_token'.")
+    refresh_token = raw_refresh.strip()
     if not refresh_token:
         raise ValueError(f"Remote [{chosen}] token JSON does not contain a 'refresh_token'.")
 

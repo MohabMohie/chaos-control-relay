@@ -44,7 +44,8 @@ import urllib.parse
 import urllib.request
 import uuid
 import weakref
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -1769,6 +1770,37 @@ def _node_matches_fallback(node: Any, target: str) -> bool:
     return False
 
 
+def _check_empty_bool_precondition(
+    pre: dict[str, Any],
+    obs: dict[str, Any],
+    *,
+    pre_key: str,
+    bool_key: str,
+    len_key: str,
+    text_key: str,
+    mismatch_code: str,
+    expected_summary: dict[str, Any],
+) -> tuple[bool, str | None]:
+    exp_empty = bool(pre[pre_key])
+    expected_summary[bool_key] = exp_empty
+    if bool_key in obs:
+        if not isinstance(obs[bool_key], bool):
+            return False, mismatch_code
+        obs_empty = obs[bool_key]
+    elif len_key in obs:
+        try:
+            obs_empty = _require_strict_int(obs[len_key], len_key) == 0
+        except ValueError:
+            return False, mismatch_code
+    elif text_key in obs:
+        obs_empty = len(str(obs.get(text_key) or "")) == 0
+    else:
+        return False, mismatch_code
+    if obs_empty != exp_empty:
+        return False, mismatch_code
+    return True, None
+
+
 def _evaluate_item_preconditions_fallback(
     preconditions: dict[str, Any] | None,
     observed_state: dict[str, Any] | None,
@@ -1789,23 +1821,18 @@ def _evaluate_item_preconditions_fallback(
         if str(obs.get("header") or "").strip() != exp_hdr:
             return False, "PRECONDITION_MISMATCH:expect_header", expected_summary, obs
     if "expect_empty_composer" in pre:
-        exp_empty = bool(pre["expect_empty_composer"])
-        expected_summary["composer_empty"] = exp_empty
-        if "composer_empty" in obs:
-            if not isinstance(obs["composer_empty"], bool):
-                return False, "PRECONDITION_MISMATCH:expect_empty_composer", expected_summary, obs
-            obs_empty = obs["composer_empty"]
-        elif "composer_text_len" in obs:
-            try:
-                obs_empty = _require_strict_int(obs["composer_text_len"], "composer_text_len") == 0
-            except ValueError:
-                return False, "PRECONDITION_MISMATCH:expect_empty_composer", expected_summary, obs
-        elif "composer_text" in obs:
-            obs_empty = len(str(obs.get("composer_text") or "")) == 0
-        else:
-            return False, "PRECONDITION_MISMATCH:expect_empty_composer", expected_summary, obs
-        if obs_empty != exp_empty:
-            return False, "PRECONDITION_MISMATCH:expect_empty_composer", expected_summary, obs
+        ok, err = _check_empty_bool_precondition(
+            pre,
+            obs,
+            pre_key="expect_empty_composer",
+            bool_key="composer_empty",
+            len_key="composer_text_len",
+            text_key="composer_text",
+            mismatch_code="PRECONDITION_MISMATCH:expect_empty_composer",
+            expected_summary=expected_summary,
+        )
+        if not ok:
+            return False, err, expected_summary, obs
     if "forbid_unread_drift" in pre and bool(pre["forbid_unread_drift"]):
         expected_summary["unread_badge_delta"] = 0
         if "unread_badge_delta" not in obs and "unread_drift" not in obs:
@@ -1839,23 +1866,18 @@ def _evaluate_item_preconditions_fallback(
         if str(obs.get("focused_role") or "").strip() != exp_role:
             return False, "PRECONDITION_MISMATCH:expect_focused_role", expected_summary, obs
     if "expect_empty_input" in pre:
-        exp_empty_in = bool(pre["expect_empty_input"])
-        expected_summary["input_empty"] = exp_empty_in
-        if "input_empty" in obs:
-            if not isinstance(obs["input_empty"], bool):
-                return False, "PRECONDITION_MISMATCH:expect_empty_input", expected_summary, obs
-            obs_empty_in = obs["input_empty"]
-        elif "input_text_len" in obs:
-            try:
-                obs_empty_in = _require_strict_int(obs["input_text_len"], "input_text_len") == 0
-            except ValueError:
-                return False, "PRECONDITION_MISMATCH:expect_empty_input", expected_summary, obs
-        elif "input_text" in obs:
-            obs_empty_in = len(str(obs.get("input_text") or "")) == 0
-        else:
-            return False, "PRECONDITION_MISMATCH:expect_empty_input", expected_summary, obs
-        if obs_empty_in != exp_empty_in:
-            return False, "PRECONDITION_MISMATCH:expect_empty_input", expected_summary, obs
+        ok, err = _check_empty_bool_precondition(
+            pre,
+            obs,
+            pre_key="expect_empty_input",
+            bool_key="input_empty",
+            len_key="input_text_len",
+            text_key="input_text",
+            mismatch_code="PRECONDITION_MISMATCH:expect_empty_input",
+            expected_summary=expected_summary,
+        )
+        if not ok:
+            return False, err, expected_summary, obs
     if "expect_element_text" in pre:
         exp_txt = str(pre["expect_element_text"] or "").strip()
         expected_summary["element_text"] = exp_txt
@@ -1872,6 +1894,21 @@ def _lease_err_code(msg: str) -> str:
     if "PLAN_DIGEST_MISMATCH" in msg:
         return "PLAN_DIGEST_MISMATCH"
     return "UNLEASED_MUTATION_FORBIDDEN"
+
+
+def _campaign_error_response(
+    exc: Exception,
+    *,
+    error_prefix: str = "",
+    prefer_exc_code: bool = False,
+) -> tuple[int, str, dict[str, Any]]:
+    msg = str(exc)
+    if isinstance(exc, CampaignLedgerFullError):
+        return 503, "Unavailable", {"ok": False, "error_code": "CAMPAIGN_LEDGER_FULL", "error": msg}
+    if isinstance(exc, CampaignBudgetConflictError):
+        return 409, "Conflict", {"ok": False, "error_code": "APPROVAL_BUDGET_EXCEEDED", "error": msg}
+    err_code = getattr(exc, "code", _lease_err_code(msg)) if prefer_exc_code else _lease_err_code(msg)
+    return 403, "Forbidden", {"ok": False, "error_code": err_code, "error": f"{error_prefix}{msg}"}
 
 
 def _verify_plaintext_rpc_step_digest(
@@ -2123,6 +2160,7 @@ class RelayState:
         self._state_save_async_lock = asyncio.Lock()
         self._drive_sync_lock = asyncio.Lock()
         self._drive_sync_dirty = False
+        self._drive_sync_task: asyncio.Task[Any] | None = None
         self._state_save_seq: int = 0
         self._state_written_seq: int = 0
         self._drive_client = DriveOAuthClient()
@@ -2425,17 +2463,14 @@ async def _send_ws_frames_locked(
     if lock is None:
         lock = asyncio.Lock()
         state._writer_locks[writer] = lock
-    async with lock:
-        if writer.is_closing():
-            raise ConnectionError("WebSocket writer is closing")
-        if pre_send_check is not None and not pre_send_check():
-            raise ConnectionError("WebSocket writer no longer active")
-
-        async def _send_all() -> None:
+    async with asyncio.timeout(timeout_s):
+        async with lock:
+            if writer.is_closing():
+                raise ConnectionError("WebSocket writer is closing")
+            if pre_send_check is not None and not pre_send_check():
+                raise ConnectionError("WebSocket writer no longer active")
             for opcode, payload in frames:
                 await _ws_send_frame(writer, opcode, payload)
-
-        await asyncio.wait_for(_send_all(), timeout=timeout_s)
 
 
 async def _send_ws_frame_locked(
@@ -2578,12 +2613,21 @@ async def send_phone_action(
 
 
 def _redact_large_fields(res: dict[str, Any]) -> dict[str, Any]:
-    if "jpeg_base64" not in res:
+    if res.get("jpeg_base64") is None:
         return res
     redacted = dict(res)
     b64 = str(redacted.get("jpeg_base64", ""))
     redacted["jpeg_base64"] = f"<omitted {len(b64)} base64 chars>"
     return redacted
+
+
+@asynccontextmanager
+async def _active_run(state: RelayState) -> AsyncIterator[None]:
+    state.active_runs += 1
+    try:
+        yield
+    finally:
+        state.active_runs = max(0, state.active_runs - 1)
 
 
 async def run_batch_steps(
@@ -2593,8 +2637,7 @@ async def run_batch_steps(
     continue_on_error: bool = False,
 ) -> dict[str, Any]:
     """Execute a list of phone steps (including wait_ms) sequentially in one pass."""
-    state.active_runs += 1
-    try:
+    async with _active_run(state):
         results: list[dict[str, Any]] = []
         all_ok = True
         error_msg: str | None = None
@@ -2649,8 +2692,6 @@ async def run_batch_steps(
         if error_msg:
             out["error"] = error_msg
         return out
-    finally:
-        state.active_runs = max(0, state.active_runs - 1)
 
 
 def _tool_call_to_phone_payload(fn_name: str, fn_args: dict[str, Any]) -> dict[str, Any]:
@@ -2817,10 +2858,9 @@ async def run_goal_loop(
     phase: str = "",
 ) -> dict[str, Any]:
     """Run a bounded gemini-2.5-flash function-calling loop with Single-Approval Law enforcement."""
-    state.active_runs += 1
     clean_phase = (phase or "").strip().upper()
     approvals_before = 1 if batch_preauthorized else 0
-    try:
+    async with _active_run(state):
         bounded_steps = max(1, min(50, _require_strict_int(max_steps, "max_steps")))
         steps_executed = 0
         halted_for_confirmation = False
@@ -3033,8 +3073,6 @@ async def run_goal_loop(
                 except Exception:
                     pass
                 trace.append({"tool": "stop_bg", "auto_cleanup": stop_bg_invoked})
-    finally:
-        state.active_runs = max(0, state.active_runs - 1)
 
 
 class DriveOAuthClient:
@@ -3362,82 +3400,100 @@ async def _execute_campaign_item_groups_async(
                 )
             await send_phone_action(state, r_step, timeout_s=10.0)
 
-    try:
-        for g_idx, grp in enumerate(item_groups):
-            if not isinstance(grp, dict):
-                continue
-            item_id = str(grp.get("item_id") or f"item_{g_idx}")
-            try:
-                wave_idx = _require_strict_int(grp.get("wave_index", 0), "wave_index")
-            except ValueError:
-                wave_idx = 0
-            pre = grp.get("preconditions") if isinstance(grp.get("preconditions"), dict) else {}
-            steps = grp.get("steps") if isinstance(grp.get("steps"), list) else []
-            recovery_nav = grp.get("recovery_nav") if isinstance(grp.get("recovery_nav"), list) else []
+    async with _active_run(state):
+        try:
+            for g_idx, grp in enumerate(item_groups):
+                if not isinstance(grp, dict):
+                    continue
+                item_id = str(grp.get("item_id") or f"item_{g_idx}")
+                try:
+                    wave_idx = _require_strict_int(grp.get("wave_index", 0), "wave_index")
+                except ValueError:
+                    wave_idx = 0
+                pre = grp.get("preconditions") if isinstance(grp.get("preconditions"), dict) else {}
+                steps = grp.get("steps") if isinstance(grp.get("steps"), list) else []
+                recovery_nav = grp.get("recovery_nav") if isinstance(grp.get("recovery_nav"), list) else []
 
-            observed: dict[str, Any] = dict(grp.get("observed_state") or {}) if isinstance(grp.get("observed_state"), dict) else {}
-            tree_failed = False
-            if pre and not observed:
-                if state.phone_writer is None:
-                    tree_failed = True
-                else:
-                    tree_res = await send_phone_action(state, {"cmd": "tree", "max_nodes": 80}, timeout_s=15.0)
-                    if not isinstance(tree_res, dict) or tree_res.get("ok") is not True:
+                observed: dict[str, Any] = dict(grp.get("observed_state") or {}) if isinstance(grp.get("observed_state"), dict) else {}
+                tree_failed = False
+                if pre and not observed:
+                    if state.phone_writer is None:
                         tree_failed = True
                     else:
-                        observed = _extract_observed_from_tree(tree_res)
+                        tree_res = await send_phone_action(state, {"cmd": "tree", "max_nodes": 80}, timeout_s=15.0)
+                        if not isinstance(tree_res, dict) or tree_res.get("ok") is not True:
+                            tree_failed = True
+                        else:
+                            observed = _extract_observed_from_tree(tree_res)
 
-            if tree_failed:
-                await _run_recovery_nav_checked(recovery_nav)
-                unexpected_findings.append({
-                    "item_id": item_id,
-                    "wave_index": wave_idx,
-                    "step_index": 0,
-                    "reason": "PRECONDITION_TREE_FAILED",
-                    "expected_state": dict(pre),
-                    "observed_state": {},
-                    "action": "SKIPPED_LEFT_UNTOUCHED",
-                    "timestamp_ms": state.now_ms(),
-                })
-                continue
-
-            if pre:
-                eval_fn = (
-                    _campaign_runner.evaluate_item_preconditions
-                    if _campaign_runner is not None
-                    else _evaluate_item_preconditions_fallback
-                )
-                ok_pre, reason, exp_s, obs_s = eval_fn(pre, observed)
-            else:
-                ok_pre, reason, exp_s, obs_s = True, None, {}, observed
-
-            if not ok_pre:
-                await _run_recovery_nav_checked(recovery_nav)
-                unexpected_findings.append({
-                    "item_id": item_id,
-                    "wave_index": wave_idx,
-                    "step_index": 0,
-                    "reason": reason or "PRECONDITION_MISMATCH",
-                    "expected_state": exp_s,
-                    "observed_state": obs_s,
-                    "action": "SKIPPED_LEFT_UNTOUCHED",
-                    "timestamp_ms": state.now_ms(),
-                })
-                continue
-
-            for s_idx, step in enumerate(steps):
-                if not isinstance(step, dict):
+                if tree_failed:
+                    await _run_recovery_nav_checked(recovery_nav)
+                    unexpected_findings.append({
+                        "item_id": item_id,
+                        "wave_index": wave_idx,
+                        "step_index": 0,
+                        "reason": "PRECONDITION_TREE_FAILED",
+                        "expected_state": dict(pre),
+                        "observed_state": {},
+                        "action": "SKIPPED_LEFT_UNTOUCHED",
+                        "timestamp_ms": state.now_ms(),
+                    })
                     continue
-                cmd = str(step.get("cmd") or "").strip().lower()
-                if cmd == "wait_ms":
-                    try:
-                        ms = max(0, min(60000, _require_strict_int(step.get("ms", 100), "ms")))
-                    except ValueError as exc:
+
+                if pre:
+                    eval_fn = (
+                        _campaign_runner.evaluate_item_preconditions
+                        if _campaign_runner is not None
+                        else _evaluate_item_preconditions_fallback
+                    )
+                    ok_pre, reason, exp_s, obs_s = eval_fn(pre, observed)
+                else:
+                    ok_pre, reason, exp_s, obs_s = True, None, {}, observed
+
+                if not ok_pre:
+                    await _run_recovery_nav_checked(recovery_nav)
+                    unexpected_findings.append({
+                        "item_id": item_id,
+                        "wave_index": wave_idx,
+                        "step_index": 0,
+                        "reason": reason or "PRECONDITION_MISMATCH",
+                        "expected_state": exp_s,
+                        "observed_state": obs_s,
+                        "action": "SKIPPED_LEFT_UNTOUCHED",
+                        "timestamp_ms": state.now_ms(),
+                    })
+                    continue
+
+                for s_idx, step in enumerate(steps):
+                    if not isinstance(step, dict):
+                        continue
+                    cmd = str(step.get("cmd") or "").strip().lower()
+                    if cmd == "wait_ms":
+                        try:
+                            ms = max(0, min(60000, _require_strict_int(step.get("ms", 100), "ms")))
+                        except ValueError as exc:
+                            unexpected_findings.append({
+                                "item_id": item_id,
+                                "wave_index": wave_idx,
+                                "step_index": s_idx,
+                                "reason": f"STEP_FAILED:{exc}",
+                                "expected_state": exp_s,
+                                "observed_state": obs_s,
+                                "action": "SKIPPED_LEFT_UNTOUCHED",
+                                "timestamp_ms": state.now_ms(),
+                            })
+                            await _run_recovery_nav_checked(recovery_nav)
+                            break
+                        await asyncio.sleep(ms / 1000.0)
+                        res: dict[str, Any] = {"ok": True, "cmd": "wait_ms", "waited_ms": ms}
+                    else:
+                        res = await send_phone_action(state, step, timeout_s=20.0)
+                    if not res.get("ok", False):
                         unexpected_findings.append({
                             "item_id": item_id,
                             "wave_index": wave_idx,
                             "step_index": s_idx,
-                            "reason": f"STEP_FAILED:{exc}",
+                            "reason": f"STEP_FAILED:{res.get('error', 'unknown')}",
                             "expected_state": exp_s,
                             "observed_state": obs_s,
                             "action": "SKIPPED_LEFT_UNTOUCHED",
@@ -3445,51 +3501,34 @@ async def _execute_campaign_item_groups_async(
                         })
                         await _run_recovery_nav_checked(recovery_nav)
                         break
-                    await asyncio.sleep(ms / 1000.0)
-                    res: dict[str, Any] = {"ok": True, "cmd": "wait_ms", "waited_ms": ms}
-                else:
-                    res = await send_phone_action(state, step, timeout_s=20.0)
-                if not res.get("ok", False):
-                    unexpected_findings.append({
+                    executed_actions.append({
                         "item_id": item_id,
                         "wave_index": wave_idx,
                         "step_index": s_idx,
-                        "reason": f"STEP_FAILED:{res.get('error', 'unknown')}",
-                        "expected_state": exp_s,
-                        "observed_state": obs_s,
-                        "action": "SKIPPED_LEFT_UNTOUCHED",
-                        "timestamp_ms": state.now_ms(),
+                        "cmd": cmd,
+                        "result": res,
                     })
-                    await _run_recovery_nav_checked(recovery_nav)
-                    break
-                executed_actions.append({
-                    "item_id": item_id,
-                    "wave_index": wave_idx,
-                    "step_index": s_idx,
-                    "cmd": cmd,
-                    "result": res,
-                })
-    except Phase0MutationForbiddenError:
-        raise
-    except Exception as exc:
-        aborted = True
-        unexpected_findings.append({
-            "item_id": "wave_transport",
-            "wave_index": 0,
-            "step_index": 0,
-            "reason": f"EXECUTION_EXCEPTION:{exc}",
-            "expected_state": {},
-            "observed_state": {},
-            "action": "SKIPPED_LEFT_UNTOUCHED",
-            "timestamp_ms": state.now_ms(),
-        })
-    finally:
-        if stop_bg_on_complete and state.phone_writer is not None:
-            try:
-                stop_res = await send_phone_action(state, {"cmd": "stop_bg"}, timeout_s=10.0)
-                stop_bg_invoked = isinstance(stop_res, dict) and stop_res.get("ok") is True
-            except Exception:
-                pass
+        except Phase0MutationForbiddenError:
+            raise
+        except Exception as exc:
+            aborted = True
+            unexpected_findings.append({
+                "item_id": "wave_transport",
+                "wave_index": 0,
+                "step_index": 0,
+                "reason": f"EXECUTION_EXCEPTION:{exc}",
+                "expected_state": {},
+                "observed_state": {},
+                "action": "SKIPPED_LEFT_UNTOUCHED",
+                "timestamp_ms": state.now_ms(),
+            })
+        finally:
+            if stop_bg_on_complete and state.phone_writer is not None:
+                try:
+                    stop_res = await send_phone_action(state, {"cmd": "stop_bg"}, timeout_s=10.0)
+                    stop_bg_invoked = isinstance(stop_res, dict) and stop_res.get("ok") is True
+                except Exception:
+                    pass
 
     return {
         "ok": not aborted,
@@ -3507,229 +3546,156 @@ async def _execute_campaign_item_groups_async(
     }
 
 
+def _drive_error_result(
+    task_id: str,
+    summary: str,
+    *,
+    error_code: str | None = None,
+    include_approvals: bool = False,
+    include_output_none: bool = False,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "task_id": task_id,
+        "status": "error",
+        "summary": summary,
+        "steps_executed": 0,
+    }
+    if error_code is not None:
+        out["error_code"] = error_code
+    if include_approvals:
+        out["approvals_during_execution"] = 0
+        out["approvals_after_execution"] = 0
+    if include_output_none:
+        out["output"] = None
+    out["completed_at"] = datetime.now(timezone.utc).isoformat()
+    return out
+
+
 async def _execute_drive_task_payload(
     state: RelayState,
     task_id: str,
     task_doc: dict[str, Any],
 ) -> dict[str, Any]:
-    counted_run = False
-    try:
-        # Blind E2EE ChaosEnvelope v2/v3 pass-through (+ optional edge ECDSA signature check)
-        env_v2 = extract_chaos_envelope_v2(task_doc)
-        if env_v2 is not None:
+    # Blind E2EE ChaosEnvelope v2/v3 pass-through (+ optional edge ECDSA signature check)
+    env_v2 = extract_chaos_envelope_v2(task_doc)
+    if env_v2 is not None:
+        try:
+            env_raw_phase = _opt_strict_phase(env_v2)
+            doc_raw_phase = _opt_strict_phase(task_doc)
+            _validate_envelope_wrapper_consistency(task_doc, env_v2)
+            _reject_mixed_envelope_fields(task_doc, env_v2)
+            target_slot = _resolve_envelope_target_slot(env_v2)
+            pre_phase = env_raw_phase or doc_raw_phase
+            _check_investigate_envelope_guard(task_doc, env_v2, pre_phase)
+        except Phase0MutationForbiddenError as exc:
+            return _drive_error_result(task_id, str(exc), error_code="PHASE0_MUTATION_FORBIDDEN", include_approvals=True)
+        except ValueError as exc:
+            return _drive_error_result(task_id, f"Blind relay pre-admission rejected envelope: {exc}", include_approvals=True)
+        edge_info = await asyncio.to_thread(verify_blind_envelope_at_edge, env_v2, now_ms=state.now_ms())
+        env_phase = env_raw_phase or str(edge_info.get("phase") or "").strip().upper() or doc_raw_phase
+        try:
+            _check_investigate_envelope_guard(task_doc, env_v2, env_phase)
+        except Phase0MutationForbiddenError as exc:
+            return _drive_error_result(task_id, str(exc), error_code="PHASE0_MUTATION_FORBIDDEN", include_approvals=True)
+        try:
+            _opt_strict_bool(task_doc, "contains_mutations", False)
+            _opt_strict_bool(env_v2, "contains_mutations", False)
+        except ValueError as exc:
+            return _drive_error_result(task_id, str(exc), include_approvals=True)
+        is_desktop = target_slot == "desktop"
+        if is_desktop and not state.is_desktop_ws_online():
+            return _drive_error_result(task_id, DESKTOP_DISCONNECTED_MSG, include_approvals=True)
+        if not is_desktop and not state.is_mobile_online():
+            return _drive_error_result(task_id, PHONE_DISCONNECTED_MSG, include_approvals=True)
+        if isinstance(env_v2.get("campaign_lease"), dict):
             try:
-                env_raw_phase = _opt_strict_phase(env_v2)
-                doc_raw_phase = _opt_strict_phase(task_doc)
-                _validate_envelope_wrapper_consistency(task_doc, env_v2)
-                _reject_mixed_envelope_fields(task_doc, env_v2)
-                target_slot = _resolve_envelope_target_slot(env_v2)
-                pre_phase = env_raw_phase or doc_raw_phase
-                _check_investigate_envelope_guard(task_doc, env_v2, pre_phase)
-            except Phase0MutationForbiddenError as exc:
-                return {
-                    "task_id": task_id,
-                    "status": "error",
-                    "error_code": "PHASE0_MUTATION_FORBIDDEN",
-                    "summary": str(exc),
-                    "steps_executed": 0,
-                    "approvals_during_execution": 0,
-                    "approvals_after_execution": 0,
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
-                }
-            except ValueError as exc:
-                return {
-                    "task_id": task_id,
-                    "status": "error",
-                    "summary": f"Blind relay pre-admission rejected envelope: {exc}",
-                    "steps_executed": 0,
-                    "approvals_during_execution": 0,
-                    "approvals_after_execution": 0,
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
-                }
-            edge_info = await asyncio.to_thread(verify_blind_envelope_at_edge, env_v2, now_ms=state.now_ms())
-            env_phase = env_raw_phase or str(edge_info.get("phase") or "").strip().upper() or doc_raw_phase
-            try:
-                _check_investigate_envelope_guard(task_doc, env_v2, env_phase)
-            except Phase0MutationForbiddenError as exc:
-                return {
-                    "task_id": task_id,
-                    "status": "error",
-                    "error_code": "PHASE0_MUTATION_FORBIDDEN",
-                    "summary": str(exc),
-                    "steps_executed": 0,
-                    "approvals_during_execution": 0,
-                    "approvals_after_execution": 0,
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
-                }
-            try:
-                _opt_strict_bool(task_doc, "contains_mutations", False)
-                _opt_strict_bool(env_v2, "contains_mutations", False)
-            except ValueError as exc:
-                return {
-                    "task_id": task_id,
-                    "status": "error",
-                    "summary": str(exc),
-                    "steps_executed": 0,
-                    "approvals_during_execution": 0,
-                    "approvals_after_execution": 0,
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
-                }
-            is_desktop = target_slot == "desktop"
-            if is_desktop and not state.is_desktop_ws_online():
-                return {
-                    "task_id": task_id,
-                    "status": "error",
-                    "summary": DESKTOP_DISCONNECTED_MSG,
-                    "steps_executed": 0,
-                    "approvals_during_execution": 0,
-                    "approvals_after_execution": 0,
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
-                }
-            if not is_desktop and not state.is_mobile_online():
-                return {
-                    "task_id": task_id,
-                    "status": "error",
-                    "summary": PHONE_DISCONNECTED_MSG,
-                    "steps_executed": 0,
-                    "approvals_during_execution": 0,
-                    "approvals_after_execution": 0,
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
-                }
-            if isinstance(env_v2.get("campaign_lease"), dict):
-                try:
-                    env_sid = _resolve_envelope_session_id(task_doc, env_v2)
-                    state.campaign_ledger.register_or_verify_wave(
-                        env_v2["campaign_lease"],
-                        device_id=target_slot,
-                        session_id=env_sid,
-                        now_ms=state.now_ms(),
-                        source="drive",
-                        allow_pre_registered_once=True,
-                    )
-                except Exception as exc:
-                    return {
-                        "task_id": task_id,
-                        "status": "error",
-                        "error_code": getattr(exc, "code", _lease_err_code(str(exc))),
-                        "summary": str(exc),
-                        "steps_executed": 0,
-                        "approvals_during_execution": 0,
-                        "approvals_after_execution": 0,
-                        "completed_at": datetime.now(timezone.utc).isoformat(),
-                    }
-            if is_desktop:
-                async with state.desktop_task_lock:
-                    slot_res = await send_slot_action(state, "desktop", env_v2, timeout_s=30.0)
-            else:
-                state.active_runs += 1
-                counted_run = True
+                env_sid = _resolve_envelope_session_id(task_doc, env_v2)
+                state.campaign_ledger.register_or_verify_wave(
+                    env_v2["campaign_lease"],
+                    device_id=target_slot,
+                    session_id=env_sid,
+                    now_ms=state.now_ms(),
+                    source="drive",
+                    allow_pre_registered_once=True,
+                )
+            except Exception as exc:
+                return _drive_error_result(
+                    task_id,
+                    str(exc),
+                    error_code=getattr(exc, "code", _lease_err_code(str(exc))),
+                    include_approvals=True,
+                )
+        if is_desktop:
+            async with state.desktop_task_lock:
+                slot_res = await send_slot_action(state, "desktop", env_v2, timeout_s=30.0)
+        else:
+            async with _active_run(state):
                 async with state.task_lock:
                     slot_res = await send_slot_action(state, "mobile", env_v2, timeout_s=30.0)
-            ok = bool(slot_res.get("ok", False))
-            return {
-                "task_id": task_id,
-                "status": "completed" if ok else "error",
-                "summary": (
-                    (
-                        "Executed blind E2EE ChaosEnvelope v3 on sealed desktop."
+        ok = bool(slot_res.get("ok", False))
+        return {
+            "task_id": task_id,
+            "status": "completed" if ok else "error",
+            "summary": (
+                (
+                    "Executed blind E2EE ChaosEnvelope v3 on sealed desktop."
+                    if is_desktop
+                    else "Executed blind E2EE ChaosEnvelope v2 on sealed phone."
+                )
+                if ok
+                else str(
+                    slot_res.get("error")
+                    or (
+                        "Sealed desktop rejected ChaosEnvelope v3."
                         if is_desktop
-                        else "Executed blind E2EE ChaosEnvelope v2 on sealed phone."
+                        else "Sealed phone rejected ChaosEnvelope v2."
                     )
-                    if ok
-                    else str(
-                        slot_res.get("error")
-                        or (
-                            "Sealed desktop rejected ChaosEnvelope v3."
-                            if is_desktop
-                            else "Sealed phone rejected ChaosEnvelope v2."
-                        )
-                    )
-                ),
-                "steps_executed": int(slot_res.get("steps_executed", 1 if ok else 0)),
-                "output": slot_res,
-                "e2ee_v2": True,
-                "approvals_during_execution": 0,
-                "approvals_after_execution": 0,
-                "completed_at": datetime.now(timezone.utc).isoformat(),
-            }
+                )
+            ),
+            "steps_executed": int(slot_res.get("steps_executed", 1 if ok else 0)),
+            "output": slot_res,
+            "e2ee_v2": True,
+            "approvals_during_execution": 0,
+            "approvals_after_execution": 0,
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+        }
 
-        state.active_runs += 1
-        counted_run = True
+    async with _active_run(state):
         if _require_e2ee_v2_enabled():
-            return {
-                "task_id": task_id,
-                "status": "error",
-                "summary": "CHAOS_REQUIRE_E2EE_V2 is enabled: unencrypted task payloads are rejected.",
-                "steps_executed": 0,
-                "output": None,
-                "completed_at": datetime.now(timezone.utc).isoformat(),
-            }
+            return _drive_error_result(
+                task_id,
+                "CHAOS_REQUIRE_E2EE_V2 is enabled: unencrypted task payloads are rejected.",
+                include_output_none=True,
+            )
         if not state.is_mobile_online():
-            return {
-                "task_id": task_id,
-                "status": "error",
-                "summary": PHONE_DISCONNECTED_MSG,
-                "steps_executed": 0,
-                "approvals_during_execution": 0,
-                "approvals_after_execution": 0,
-                "completed_at": datetime.now(timezone.utc).isoformat(),
-            }
+            return _drive_error_result(task_id, PHONE_DISCONNECTED_MSG, include_approvals=True)
 
         try:
             task_phase = _opt_strict_phase(task_doc)
         except ValueError as exc:
-            return {
-                "task_id": task_id,
-                "status": "error",
-                "summary": str(exc),
-                "steps_executed": 0,
-                "approvals_during_execution": 0,
-                "approvals_after_execution": 0,
-                "completed_at": datetime.now(timezone.utc).isoformat(),
-            }
+            return _drive_error_result(task_id, str(exc), include_approvals=True)
         if task_phase == "INVESTIGATE":
             try:
                 _validate_phase0_relay_payload(task_doc)
             except Phase0MutationForbiddenError as exc:
-                return {
-                    "task_id": task_id,
-                    "status": "error",
-                    "error_code": "PHASE0_MUTATION_FORBIDDEN",
-                    "summary": str(exc),
-                    "steps_executed": 0,
-                    "approvals_during_execution": 0,
-                    "approvals_after_execution": 0,
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
-                }
+                return _drive_error_result(task_id, str(exc), error_code="PHASE0_MUTATION_FORBIDDEN", include_approvals=True)
 
         try:
             _opt_strict_bool(task_doc, "contains_mutations", False)
             stop_bg_opt = _opt_strict_bool(task_doc, "stop_bg_on_complete", True)
             cont_err_opt = _opt_strict_bool(task_doc, "continue_on_error", False)
         except ValueError as exc:
-            return {
-                "task_id": task_id,
-                "status": "error",
-                "summary": str(exc),
-                "steps_executed": 0,
-                "approvals_during_execution": 0,
-                "approvals_after_execution": 0,
-                "completed_at": datetime.now(timezone.utc).isoformat(),
-            }
+            return _drive_error_result(task_id, str(exc), include_approvals=True)
 
         lease_doc = task_doc.get("campaign_lease")
         if isinstance(task_doc.get("item_groups"), list):
             if not isinstance(lease_doc, dict):
-                return {
-                    "task_id": task_id,
-                    "status": "error",
-                    "error_code": "UNLEASED_MUTATION_FORBIDDEN",
-                    "summary": "UNLEASED_MUTATION_FORBIDDEN: Drive item_groups task requires CampaignApprovalLease",
-                    "steps_executed": 0,
-                    "approvals_during_execution": 0,
-                    "approvals_after_execution": 0,
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
-                }
+                return _drive_error_result(
+                    task_id,
+                    "UNLEASED_MUTATION_FORBIDDEN: Drive item_groups task requires CampaignApprovalLease",
+                    error_code="UNLEASED_MUTATION_FORBIDDEN",
+                    include_approvals=True,
+                )
             try:
                 _verify_plaintext_lease_digests(task_doc, lease_doc)
                 _prevalidate_item_groups(task_doc["item_groups"])
@@ -3743,27 +3709,14 @@ async def _execute_drive_task_payload(
                     allow_pre_registered_once=True,
                 )
             except Phase0MutationForbiddenError as exc:
-                return {
-                    "task_id": task_id,
-                    "status": "error",
-                    "error_code": "PHASE0_MUTATION_FORBIDDEN",
-                    "summary": str(exc),
-                    "steps_executed": 0,
-                    "approvals_during_execution": 0,
-                    "approvals_after_execution": 0,
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
-                }
+                return _drive_error_result(task_id, str(exc), error_code="PHASE0_MUTATION_FORBIDDEN", include_approvals=True)
             except Exception as exc:
-                return {
-                    "task_id": task_id,
-                    "status": "error",
-                    "error_code": getattr(exc, "code", _lease_err_code(str(exc))),
-                    "summary": str(exc),
-                    "steps_executed": 0,
-                    "approvals_during_execution": 0,
-                    "approvals_after_execution": 0,
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
-                }
+                return _drive_error_result(
+                    task_id,
+                    str(exc),
+                    error_code=getattr(exc, "code", _lease_err_code(str(exc))),
+                    include_approvals=True,
+                )
             async with state.task_lock:
                 camp_res = await _execute_campaign_item_groups_async(
                     state,
@@ -3784,54 +3737,30 @@ async def _execute_drive_task_payload(
                 try:
                     _reject_forbidden_step_keys(s, f"Drive steps[{s_idx}]")
                 except Phase0MutationForbiddenError as exc:
-                    return {
-                        "task_id": task_id,
-                        "status": "error",
-                        "error_code": "PHASE0_MUTATION_FORBIDDEN",
-                        "summary": str(exc),
-                        "steps_executed": 0,
-                        "approvals_during_execution": 0,
-                        "approvals_after_execution": 0,
-                        "completed_at": datetime.now(timezone.utc).isoformat(),
-                    }
+                    return _drive_error_result(task_id, str(exc), error_code="PHASE0_MUTATION_FORBIDDEN", include_approvals=True)
                 try:
                     _opt_strict_bool(s, "continue_on_error", False)
                 except ValueError as exc:
-                    return {
-                        "task_id": task_id,
-                        "status": "error",
-                        "summary": f"Invalid steps[{s_idx}].continue_on_error: {exc}",
-                        "steps_executed": 0,
-                        "approvals_during_execution": 0,
-                        "approvals_after_execution": 0,
-                        "completed_at": datetime.now(timezone.utc).isoformat(),
-                    }
+                    return _drive_error_result(
+                        task_id,
+                        f"Invalid steps[{s_idx}].continue_on_error: {exc}",
+                        include_approvals=True,
+                    )
         if (
             not isinstance(lease_doc, dict)
             and any(_is_mutating_rpc_payload(s, slot="mobile") for s in steps if isinstance(s, dict))
         ):
-            return {
-                "task_id": task_id,
-                "status": "error",
-                "error_code": "UNLEASED_MUTATION_FORBIDDEN",
-                "summary": "UNLEASED_MUTATION_FORBIDDEN: mutating Drive task requires CampaignApprovalLease",
-                "steps_executed": 0,
-                "approvals_during_execution": 0,
-                "approvals_after_execution": 0,
-                "completed_at": datetime.now(timezone.utc).isoformat(),
-            }
+            return _drive_error_result(
+                task_id,
+                "UNLEASED_MUTATION_FORBIDDEN: mutating Drive task requires CampaignApprovalLease",
+                error_code="UNLEASED_MUTATION_FORBIDDEN",
+                include_approvals=True,
+            )
         goal = str(task_doc.get("goal") or "").strip()
         try:
             max_steps = _require_strict_int(task_doc.get("max_steps", 15), "max_steps")
         except ValueError as exc:
-            return {
-                "task_id": task_id,
-                "status": "error",
-                "summary": f"Invalid max_steps: {exc}",
-                "steps_executed": 0,
-                "output": None,
-                "completed_at": datetime.now(timezone.utc).isoformat(),
-            }
+            return _drive_error_result(task_id, f"Invalid max_steps: {exc}", include_output_none=True)
         gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
         if goal and not steps and not gemini_key:
             return {
@@ -3860,16 +3789,12 @@ async def _execute_drive_task_payload(
                     allow_pre_registered_once=True,
                 )
             except Exception as exc:
-                return {
-                    "task_id": task_id,
-                    "status": "error",
-                    "error_code": getattr(exc, "code", _lease_err_code(str(exc))),
-                    "summary": str(exc),
-                    "steps_executed": 0,
-                    "approvals_during_execution": 0,
-                    "approvals_after_execution": 0,
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
-                }
+                return _drive_error_result(
+                    task_id,
+                    str(exc),
+                    error_code=getattr(exc, "code", _lease_err_code(str(exc))),
+                    include_approvals=True,
+                )
         stop_bg = stop_bg_opt
 
         total_steps = 0
@@ -3943,9 +3868,6 @@ async def _execute_drive_task_payload(
         if goal_error_code:
             out_doc["error_code"] = goal_error_code
         return out_doc
-    finally:
-        if counted_run:
-            state.active_runs = max(0, state.active_runs - 1)
 
 
 def _drive_credentials() -> tuple[str, str, str] | None:
@@ -3966,46 +3888,52 @@ def _is_eligible_drive_file(f: Any, rejected: dict[str, None]) -> bool:
 
 
 async def _sync_devices_registry_to_drive(state: RelayState) -> None:
-    creds = _drive_credentials()
-    if creds is None:
-        return
-    folder_id = os.environ.get("GDRIVE_RESULTS_FOLDER_ID", "").strip() or DEFAULT_GDRIVE_RESULTS_FOLDER_ID
-    if not folder_id or folder_id.startswith("REPLACE_WITH_"):
-        return
-    state._drive_sync_dirty = True
-    if state._drive_sync_lock.locked():
-        return
-    async with state._drive_sync_lock:
-        while state._drive_sync_dirty:
-            state._drive_sync_dirty = False
-            creds = _drive_credentials()
-            if creds is None:
-                return
-            folder_id = os.environ.get("GDRIVE_RESULTS_FOLDER_ID", "").strip() or DEFAULT_GDRIVE_RESULTS_FOLDER_ID
-            if not folder_id or folder_id.startswith("REPLACE_WITH_"):
-                return
-            try:
-                client = state._drive_client
-                token = await asyncio.to_thread(client.get_access_token, *creds)
-                now_ms = state.now_ms()
-                payload = {
-                    "schema": "chaos-devices-registry/v1.3",
-                    "relay_version": RELAY_VERSION,
-                    "updated_at_ms": now_ms,
-                    "devices": state.snapshot_devices(now_ms=now_ms),
-                }
-                await asyncio.to_thread(client.upsert_devices_registry, token, folder_id, payload)
-            except Exception as exc:
-                print(f"[devices_drive_sync] warning: {exc}", file=sys.stderr, flush=True)
+    try:
+        creds = _drive_credentials()
+        if creds is None:
+            return
+        folder_id = os.environ.get("GDRIVE_RESULTS_FOLDER_ID", "").strip() or DEFAULT_GDRIVE_RESULTS_FOLDER_ID
+        if not folder_id or folder_id.startswith("REPLACE_WITH_"):
+            return
+        state._drive_sync_dirty = True
+        if state._drive_sync_lock.locked():
+            return
+        async with state._drive_sync_lock:
+            while state._drive_sync_dirty:
+                state._drive_sync_dirty = False
+                creds = _drive_credentials()
+                if creds is None:
+                    return
+                folder_id = os.environ.get("GDRIVE_RESULTS_FOLDER_ID", "").strip() or DEFAULT_GDRIVE_RESULTS_FOLDER_ID
+                if not folder_id or folder_id.startswith("REPLACE_WITH_"):
+                    return
+                try:
+                    client = state._drive_client
+                    token = await asyncio.to_thread(client.get_access_token, *creds)
+                    now_ms = state.now_ms()
+                    payload = {
+                        "schema": "chaos-devices-registry/v1.3",
+                        "relay_version": RELAY_VERSION,
+                        "updated_at_ms": now_ms,
+                        "devices": state.snapshot_devices(now_ms=now_ms),
+                    }
+                    await asyncio.to_thread(client.upsert_devices_registry, token, folder_id, payload)
+                except Exception as exc:
+                    print(f"[devices_drive_sync] warning: {exc}", file=sys.stderr, flush=True)
+    finally:
+        if state._drive_sync_task is asyncio.current_task():
+            state._drive_sync_task = None
 
 
 def _schedule_drive_registry_sync(state: RelayState) -> None:
     if _drive_credentials() is None:
         return
     state._drive_sync_dirty = True
-    if state._drive_sync_lock.locked():
+    if state._drive_sync_task is not None and not state._drive_sync_task.done():
         return
-    _track_bg_task(state, asyncio.create_task(_sync_devices_registry_to_drive(state)))
+    task = asyncio.create_task(_sync_devices_registry_to_drive(state))
+    state._drive_sync_task = task
+    _track_bg_task(state, task)
 
 
 async def process_drive_queue_once(
@@ -4562,8 +4490,13 @@ async def _handle_ws(
                 try:
                     if pending_save is not None:
                         await state._flush_devices_state_bytes_async(*pending_save)
-                    if writer.is_closing():
-                        raise ConnectionError("WebSocket writer is closing")
+                    active_w = state.phone_writer if ws_slot == "mobile" else state.desktop_writer
+                    if (
+                        writer.is_closing()
+                        or active_w is not writer
+                        or state.devices[ws_slot].get("disconnected_by_user", False)
+                    ):
+                        raise ConnectionError("WebSocket writer no longer active")
                     await asyncio.wait_for(
                         _ws_send_frame(
                             writer,
@@ -4682,12 +4615,24 @@ async def _read_http_json_body(
     return parsed
 
 
-async def _handle_devices_heartbeat(
-    state: RelayState,
+async def _read_json_or_400(
+    reader: asyncio.StreamReader,
+    headers: dict[str, str],
+    writer: asyncio.StreamWriter,
+) -> dict[str, Any] | None:
+    try:
+        return await _read_http_json_body(reader, headers)
+    except Exception as exc:
+        await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Bad JSON: {exc}"})
+        return None
+
+
+async def _validate_slot_or_400(
     body: dict[str, Any],
     writer: asyncio.StreamWriter,
-) -> None:
-    slot = str(body.get("slot") or "desktop").strip().lower()
+    default: str = "",
+) -> str | None:
+    slot = str(body.get("slot") or default).strip().lower()
     if slot not in VALID_DEVICE_SLOTS:
         await _send_http_json(
             writer,
@@ -4695,6 +4640,17 @@ async def _handle_devices_heartbeat(
             "Bad Request",
             {"ok": False, "error": f"Invalid slot {slot!r}; expected 'mobile' or 'desktop'."},
         )
+        return None
+    return slot
+
+
+async def _handle_devices_heartbeat(
+    state: RelayState,
+    body: dict[str, Any],
+    writer: asyncio.StreamWriter,
+) -> None:
+    slot = await _validate_slot_or_400(body, writer, default="desktop")
+    if slot is None:
         return
 
     rec = state.devices[slot]
@@ -4799,7 +4755,7 @@ async def _handle_devices_heartbeat(
             "slot": slot,
             "online": online,
             "disconnected_by_user": bool(rec.get("disconnected_by_user", False)),
-            "nickname": auth_nick,
+            "nickname": str(rec.get("nickname") or auth_nick),
             "server_time_ms": resp_now_ms,
         },
     )
@@ -4810,14 +4766,8 @@ async def _handle_devices_rename(
     body: dict[str, Any],
     writer: asyncio.StreamWriter,
 ) -> None:
-    slot = str(body.get("slot") or "").strip().lower()
-    if slot not in VALID_DEVICE_SLOTS:
-        await _send_http_json(
-            writer,
-            400,
-            "Bad Request",
-            {"ok": False, "error": f"Invalid slot {slot!r}; expected 'mobile' or 'desktop'."},
-        )
+    slot = await _validate_slot_or_400(body, writer)
+    if slot is None:
         return
 
     raw_nick = body.get("new_nickname") if "new_nickname" in body else body.get("nickname")
@@ -4862,6 +4812,8 @@ async def _handle_devices_rename(
             if target_w is None or id(target_w) in seen_writers:
                 continue
             seen_writers.add(id(target_w))
+            if rec.get("nickname") != new_nick:
+                break
             try:
                 await _send_ws_frame_locked(state, target_w, 0x1, evt_bytes)
             except Exception:
@@ -4891,14 +4843,8 @@ async def _handle_devices_disconnect(
     body: dict[str, Any],
     writer: asyncio.StreamWriter,
 ) -> None:
-    slot = str(body.get("slot") or "").strip().lower()
-    if slot not in VALID_DEVICE_SLOTS:
-        await _send_http_json(
-            writer,
-            400,
-            "Bad Request",
-            {"ok": False, "error": f"Invalid slot {slot!r}; expected 'mobile' or 'desktop'."},
-        )
+    slot = await _validate_slot_or_400(body, writer)
+    if slot is None:
         return
 
     action = str(body.get("action") or "disconnect").strip().lower()
@@ -5190,37 +5136,29 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             return
 
         if path == "/devices/heartbeat" and method == "POST":
-            try:
-                body = await _read_http_json_body(reader, headers)
-            except Exception as exc:
-                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Bad JSON: {exc}"})
+            body = await _read_json_or_400(reader, headers, writer)
+            if body is None:
                 return
             await _handle_devices_heartbeat(state, body, writer)
             return
 
         if path == "/devices/rename" and method == "POST":
-            try:
-                body = await _read_http_json_body(reader, headers)
-            except Exception as exc:
-                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Bad JSON: {exc}"})
+            body = await _read_json_or_400(reader, headers, writer)
+            if body is None:
                 return
             await _handle_devices_rename(state, body, writer)
             return
 
         if path == "/devices/disconnect" and method == "POST":
-            try:
-                body = await _read_http_json_body(reader, headers)
-            except Exception as exc:
-                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Bad JSON: {exc}"})
+            body = await _read_json_or_400(reader, headers, writer)
+            if body is None:
                 return
             await _handle_devices_disconnect(state, body, writer)
             return
 
         if path == "/campaign/register-lease" and method == "POST":
-            try:
-                body = await _read_http_json_body(reader, headers)
-            except Exception as exc:
-                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Bad JSON: {exc}"})
+            body = await _read_json_or_400(reader, headers, writer)
+            if body is None:
                 return
             lease_obj = body.get("campaign_lease") if isinstance(body.get("campaign_lease"), dict) else body
             if "device_id" not in body:
@@ -5245,21 +5183,8 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     session_id=session_id,
                     now_ms=state.now_ms(),
                 )
-            except CampaignLedgerFullError as exc:
-                await _send_http_json(
-                    writer,
-                    503,
-                    "Service Unavailable",
-                    {"ok": False, "error_code": "CAMPAIGN_LEDGER_FULL", "error": str(exc)},
-                )
-                return
-            except CampaignBudgetConflictError as exc:
-                await _send_http_json(
-                    writer,
-                    409,
-                    "Conflict",
-                    {"ok": False, "error_code": "APPROVAL_BUDGET_EXCEEDED", "error": str(exc)},
-                )
+            except (CampaignLedgerFullError, CampaignBudgetConflictError) as exc:
+                await _send_http_json(writer, *_campaign_error_response(exc))
                 return
             except Exception as exc:
                 await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": str(exc)})
@@ -5268,10 +5193,8 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             return
 
         if path == "/rpc" and method == "POST":
-            try:
-                payload = await _read_http_json_body(reader, headers)
-            except Exception as exc:
-                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Bad JSON: {exc}"})
+            payload = await _read_json_or_400(reader, headers, writer)
+            if payload is None:
                 return
 
             try:
@@ -5361,33 +5284,14 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                             session_id=env_sid,
                             now_ms=state.now_ms(),
                         )
-                    except CampaignLedgerFullError as exc:
-                        await _send_http_json(
-                            writer,
-                            503,
-                            "Service Unavailable",
-                            {"ok": False, "error_code": "CAMPAIGN_LEDGER_FULL", "error": str(exc)},
-                        )
-                        return
-                    except CampaignBudgetConflictError as exc:
-                        await _send_http_json(
-                            writer,
-                            409,
-                            "Conflict",
-                            {"ok": False, "error_code": "APPROVAL_BUDGET_EXCEEDED", "error": str(exc)},
-                        )
-                        return
                     except Exception as exc:
-                        msg = str(exc)
                         await _send_http_json(
                             writer,
-                            403,
-                            "Forbidden",
-                            {
-                                "ok": False,
-                                "error_code": getattr(exc, "code", _lease_err_code(msg)),
-                                "error": f"Blind relay pre-admission rejected envelope: {msg}",
-                            },
+                            *_campaign_error_response(
+                                exc,
+                                error_prefix="Blind relay pre-admission rejected envelope: ",
+                                prefer_exc_code=True,
+                            ),
                         )
                         return
                 action_payload: dict[str, Any] = env_v2
@@ -5445,30 +5349,8 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                             session_id=str(payload.get("session_id") or ""),
                             now_ms=state.now_ms(),
                         )
-                    except CampaignLedgerFullError as exc:
-                        await _send_http_json(
-                            writer,
-                            503,
-                            "Service Unavailable",
-                            {"ok": False, "error_code": "CAMPAIGN_LEDGER_FULL", "error": str(exc)},
-                        )
-                        return
-                    except CampaignBudgetConflictError as exc:
-                        await _send_http_json(
-                            writer,
-                            409,
-                            "Conflict",
-                            {"ok": False, "error_code": "APPROVAL_BUDGET_EXCEEDED", "error": str(exc)},
-                        )
-                        return
                     except Exception as exc:
-                        msg = str(exc)
-                        await _send_http_json(
-                            writer,
-                            403,
-                            "Forbidden",
-                            {"ok": False, "error_code": _lease_err_code(msg), "error": msg},
-                        )
+                        await _send_http_json(writer, *_campaign_error_response(exc))
                         return
                 elif _is_mutating_rpc_payload(payload, slot="mobile"):
                     await _send_http_json(
@@ -5493,10 +5375,8 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             return
 
         if path == "/batch" and method == "POST":
-            try:
-                body = await _read_http_json_body(reader, headers)
-            except Exception as exc:
-                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Bad JSON: {exc}"})
+            body = await _read_json_or_400(reader, headers, writer)
+            if body is None:
                 return
 
             try:
@@ -5574,45 +5454,23 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                             source="batch",
                             allow_pre_registered_once=True,
                         )
-                    except CampaignLedgerFullError as exc:
-                        await _send_http_json(
-                            writer,
-                            503,
-                            "Service Unavailable",
-                            {"ok": False, "error_code": "CAMPAIGN_LEDGER_FULL", "error": str(exc)},
-                        )
-                        return
-                    except CampaignBudgetConflictError as exc:
-                        await _send_http_json(
-                            writer,
-                            409,
-                            "Conflict",
-                            {"ok": False, "error_code": "APPROVAL_BUDGET_EXCEEDED", "error": str(exc)},
-                        )
-                        return
                     except Exception as exc:
-                        msg = str(exc)
                         await _send_http_json(
                             writer,
-                            403,
-                            "Forbidden",
-                            {
-                                "ok": False,
-                                "error_code": getattr(exc, "code", _lease_err_code(msg)),
-                                "error": f"Blind relay pre-admission rejected envelope: {msg}",
-                            },
+                            *_campaign_error_response(
+                                exc,
+                                error_prefix="Blind relay pre-admission rejected envelope: ",
+                                prefer_exc_code=True,
+                            ),
                         )
                         return
                 if target_slot == "desktop":
                     async with state.desktop_task_lock:
                         result = await send_slot_action(state, "desktop", env_v2, timeout_s=30.0)
                 else:
-                    state.active_runs += 1
-                    try:
+                    async with _active_run(state):
                         async with state.task_lock:
                             result = await send_slot_action(state, "mobile", env_v2, timeout_s=30.0)
-                    finally:
-                        state.active_runs = max(0, state.active_runs - 1)
                 await _send_http_json(writer, 200, "OK", result)
                 return
 
@@ -5691,32 +5549,9 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         source="batch",
                         allow_pre_registered_once=True,
                     )
-                except CampaignLedgerFullError as exc:
-                    await _send_http_json(
-                        writer,
-                        503,
-                        "Service Unavailable",
-                        {"ok": False, "error_code": "CAMPAIGN_LEDGER_FULL", "error": str(exc)},
-                    )
-                    return
-                except CampaignBudgetConflictError as exc:
-                    await _send_http_json(
-                        writer,
-                        409,
-                        "Conflict",
-                        {"ok": False, "error_code": "APPROVAL_BUDGET_EXCEEDED", "error": str(exc)},
-                    )
-                    return
                 except Exception as exc:
-                    msg = str(exc)
-                    await _send_http_json(
-                        writer,
-                        403,
-                        "Forbidden",
-                        {"ok": False, "error_code": _lease_err_code(msg), "error": msg},
-                    )
+                    await _send_http_json(writer, *_campaign_error_response(exc))
                     return
-                state.active_runs += 1
                 try:
                     async with state.task_lock:
                         result = await _execute_campaign_item_groups_async(
@@ -5734,8 +5569,6 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         {"ok": False, "error_code": "PHASE0_MUTATION_FORBIDDEN", "error": str(exc)},
                     )
                     return
-                finally:
-                    state.active_runs = max(0, state.active_runs - 1)
                 await _send_http_json(writer, 200, "OK", result)
                 return
 
@@ -5808,50 +5641,22 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         source="batch",
                         allow_pre_registered_once=True,
                     )
-                except CampaignLedgerFullError as exc:
-                    await _send_http_json(
-                        writer,
-                        503,
-                        "Service Unavailable",
-                        {"ok": False, "error_code": "CAMPAIGN_LEDGER_FULL", "error": str(exc)},
-                    )
-                    return
-                except CampaignBudgetConflictError as exc:
-                    await _send_http_json(
-                        writer,
-                        409,
-                        "Conflict",
-                        {"ok": False, "error_code": "APPROVAL_BUDGET_EXCEEDED", "error": str(exc)},
-                    )
-                    return
                 except Exception as exc:
-                    msg = str(exc)
-                    await _send_http_json(
-                        writer,
-                        403,
-                        "Forbidden",
-                        {"ok": False, "error_code": _lease_err_code(msg), "error": msg},
-                    )
+                    await _send_http_json(writer, *_campaign_error_response(exc))
                     return
-            state.active_runs += 1
-            try:
-                async with state.task_lock:
-                    result = await run_batch_steps(
-                        state,
-                        steps,
-                        stop_bg_on_complete=stop_bg,
-                        continue_on_error=cont_err,
-                    )
-            finally:
-                state.active_runs = max(0, state.active_runs - 1)
+            async with state.task_lock:
+                result = await run_batch_steps(
+                    state,
+                    steps,
+                    stop_bg_on_complete=stop_bg,
+                    continue_on_error=cont_err,
+                )
             await _send_http_json(writer, 200, "OK", result)
             return
 
         if path == "/goal" and method == "POST":
-            try:
-                body = await _read_http_json_body(reader, headers)
-            except Exception as exc:
-                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Bad JSON: {exc}"})
+            body = await _read_json_or_400(reader, headers, writer)
+            if body is None:
                 return
             if _require_e2ee_v2_enabled():
                 await _send_http_json(
@@ -5963,33 +5768,10 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         allow_pre_registered_once=True,
                     )
                     goal_preauth = True
-                except CampaignLedgerFullError as exc:
-                    await _send_http_json(
-                        writer,
-                        503,
-                        "Service Unavailable",
-                        {"ok": False, "error_code": "CAMPAIGN_LEDGER_FULL", "error": str(exc)},
-                    )
-                    return
-                except CampaignBudgetConflictError as exc:
-                    await _send_http_json(
-                        writer,
-                        409,
-                        "Conflict",
-                        {"ok": False, "error_code": "APPROVAL_BUDGET_EXCEEDED", "error": str(exc)},
-                    )
-                    return
                 except Exception as exc:
-                    msg = str(exc)
-                    await _send_http_json(
-                        writer,
-                        403,
-                        "Forbidden",
-                        {"ok": False, "error_code": _lease_err_code(msg), "error": msg},
-                    )
+                    await _send_http_json(writer, *_campaign_error_response(exc))
                     return
 
-            state.active_runs += 1
             try:
                 async with state.task_lock:
                     result = await run_goal_loop(
@@ -6009,8 +5791,6 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     {"ok": False, "status": "error", "error": f"Goal execution failed: {exc}"},
                 )
                 return
-            finally:
-                state.active_runs = max(0, state.active_runs - 1)
             if result.get("error_code") in ("UNLEASED_MUTATION_FORBIDDEN", "PHASE0_MUTATION_FORBIDDEN"):
                 await _send_http_json(writer, 403, "Forbidden", result)
             else:
@@ -6052,7 +5832,11 @@ async def _shutdown_relay_state(state: RelayState) -> None:
             pass
     if state._bg_tasks:
         pending_bg = list(state._bg_tasks)
-        await asyncio.wait(pending_bg, timeout=2.0)
+        _done, still_pending = await asyncio.wait(pending_bg, timeout=2.0)
+        if still_pending:
+            for task in still_pending:
+                task.cancel()
+            await asyncio.gather(*still_pending, return_exceptions=True)
 
 
 async def serve(

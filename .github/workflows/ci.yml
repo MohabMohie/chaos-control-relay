@@ -13,6 +13,7 @@ jobs:
   verify:
     name: Syntax, Unit Tests & Public Hygiene
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -25,7 +26,23 @@ jobs:
           python-version: "3.12"
 
       - name: Check Python syntax
-        run: python3 -m py_compile chaos_control_relay.py scripts/print_render_drive_env.py tests/test_relay_v1_1.py tests/test_relay_hardening.py
+        run: |
+          python3 - <<'PY'
+          import pathlib, py_compile, sys
+
+          root = pathlib.Path(".")
+          files = sorted(
+              set(root.glob("*.py"))
+              | set(root.glob("scripts/*.py"))
+              | set(root.glob("tests/*.py"))
+          )
+          if not files:
+              print("[FAIL] No Python files discovered to compile.", file=sys.stderr)
+              sys.exit(1)
+          for path in files:
+              py_compile.compile(str(path), doraise=True)
+          print(f"[PASS] Compiled {len(files)} Python file(s).")
+          PY
 
       - name: Check public config hygiene and zero interactive input()
         run: |
@@ -39,10 +56,37 @@ jobs:
               if not val.startswith("REPLACE_WITH_"):
                   errors.append(f"render.yaml contains hardcoded ID/value: {val[:8]}...")
 
-          tree = ast.parse(pathlib.Path("chaos_control_relay.py").read_text(encoding="utf-8"))
-          for node in ast.walk(tree):
-              if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "input":
-                  errors.append(f"chaos_control_relay.py:{node.lineno} forbids interactive input()")
+          py_targets = [pathlib.Path("chaos_control_relay.py"), *sorted(pathlib.Path("scripts").glob("*.py"))]
+          for py_path in py_targets:
+              tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+              for node in ast.walk(tree):
+                  if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "input":
+                      errors.append(f"{py_path.as_posix()}:{node.lineno} forbids interactive input()")
+
+          scan_targets = [
+              pathlib.Path("chaos_control_relay.py"),
+              *sorted(pathlib.Path("scripts").glob("*.py")),
+              pathlib.Path("README.md"),
+              pathlib.Path("render.yaml"),
+          ]
+          local_path_re = re.compile("|".join(f"/{d}/" for d in ("home", "media", "Users")))
+          pem_re = re.compile("-----" + "BEGIN " + r"(?:[A-Z0-9 ]+ )?" + "PRIVATE " + "KEY" + "-----")
+          email_re = re.compile(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)\b")
+          allowed_email_domains = {"example.com", "example.org", "example.net"}
+
+          for path in scan_targets:
+              text = path.read_text(encoding="utf-8")
+              label = path.as_posix()
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  pm = local_path_re.search(line)
+                  if pm:
+                      errors.append(f"{label}:{lineno} contains local absolute path prefix {pm.group(0)}")
+                  if pem_re.search(line):
+                      errors.append(f"{label}:{lineno} contains PEM private key marker")
+                  for em in email_re.finditer(line):
+                      domain = em.group(1).lower()
+                      if domain not in allowed_email_domains:
+                          errors.append(f"{label}:{lineno} contains non-RFC2606 email domain @{domain}")
 
           if errors:
               for err in errors:
@@ -50,6 +94,9 @@ jobs:
               sys.exit(1)
           print("[PASS] Public config hygiene and non-interactive checks passed.")
           PY
+
+      - name: Check standalone relay contract
+        run: python3 scripts/check_relay_parity.py
 
       - name: Run unit and integration tests
         run: python3 -m unittest discover -s tests -v

@@ -13,10 +13,10 @@ Zero-dependency Python 3.11+ `asyncio` WebSocket & HTTPS relay for **ChaosContro
 | `POST /devices/heartbeat` | `Bearer <CHAOS_CONTROL_SECRET>` | Updates paired device presence (`45s` desktop TTL), returns authoritative server nickname and `disconnected_by_user` state. |
 | `POST /devices/rename` | `Bearer <CHAOS_CONTROL_SECRET>` | Validates `^[a-z0-9][a-z0-9_-]{1,23}$`, blocks slot collisions (`HTTP 409`), persists state, and notifies connected WS clients. |
 | `POST /devices/disconnect` | `Bearer <CHAOS_CONTROL_SECRET>` | Remotely disconnects or re-enables (`action: "disconnect" \| "reconnect"`) `mobile` or `desktop` slot. |
-| `POST /campaign/register-lease` | `Bearer <CHAOS_CONTROL_SECRET>` | Registers or validates a single-approval `CampaignApprovalLease` (`MAX_APPROVALS = 1`, `409 APPROVAL_BUDGET_EXCEEDED` on duplicate/budget/digest violations). |
-| `POST /rpc` | `Bearer <CHAOS_CONTROL_SECRET>` | Sends a single phone action or blind `ChaosEnvelope v2/v3`. Mutating plaintext actions require an active `campaign_lease` matching `steps_sha256` (`403 UNLEASED_MUTATION_FORBIDDEN`). |
-| `POST /batch` | `Bearer <CHAOS_CONTROL_SECRET>` | Runs blind `ChaosEnvelope v2/v3`, leased `item_groups[]` (with precondition checks and `SKIP_AND_DEFER_TO_END_REPORT`), or `steps[]` sequentially (including `wait_ms`). Enforces `CHAOS_REQUIRE_E2EE_V2`. |
-| `POST /goal` | `Bearer <CHAOS_CONTROL_SECRET>` | Runs `{"goal": "...", "max_steps": 15, "stop_bg_on_complete": true}` via `gemini-2.5-flash` tool calling. Enforces Phase 0 read-only rules, lease requirement for mutations, and `CHAOS_REQUIRE_E2EE_V2`. |
+| `POST /campaign/register-lease` | `Bearer <CHAOS_CONTROL_SECRET>` | Registers or validates a single-approval `CampaignApprovalLease` (`MAX_APPROVALS = 1`, `409 APPROVAL_BUDGET_EXCEEDED` on duplicate/budget/digest violations, `503 CAMPAIGN_LEDGER_FULL` when active leases hit `CHAOS_MAX_CAMPAIGN_LEASES`). |
+| `POST /rpc` | `Bearer <CHAOS_CONTROL_SECRET>` | Sends a single phone action or blind `ChaosEnvelope v2/v3` (including `target_slot="desktop"` direct WS routing). Mutating plaintext actions require an active `campaign_lease` matching `steps_sha256` (`403 UNLEASED_MUTATION_FORBIDDEN`); full ledger returns `503 CAMPAIGN_LEDGER_FULL`. |
+| `POST /batch` | `Bearer <CHAOS_CONTROL_SECRET>` | Runs blind `ChaosEnvelope v2/v3` (including `target_slot="desktop"` direct WS routing), leased `item_groups[]` (with precondition checks and `SKIP_AND_DEFER_TO_END_REPORT`), or `steps[]` sequentially (including `wait_ms`). Enforces `CHAOS_REQUIRE_E2EE_V2` and fails closed with `503 CAMPAIGN_LEDGER_FULL` when ledger capacity is reached. |
+| `POST /goal` | `Bearer <CHAOS_CONTROL_SECRET>` | Runs `{"goal": "...", "max_steps": 15, "stop_bg_on_complete": true}` via `gemini-2.5-flash` tool calling. Enforces Phase 0 read-only rules, lease requirement for mutations, `CHAOS_REQUIRE_E2EE_V2`, and fail-closed `503 CAMPAIGN_LEDGER_FULL`. |
 
 ## Environment Variables (Render -> Environment)
 
@@ -37,10 +37,23 @@ Zero-dependency Python 3.11+ `asyncio` WebSocket & HTTPS relay for **ChaosContro
 | `CHAOS_IDLE_BG_TIMEOUT_S` | Optional | `90` | Idle VirtualDisplay auto-release timeout in seconds. |
 | `CHAOS_DESKTOP_HEARTBEAT_TTL_MS` | Optional | `45000` | Desktop heartbeat staleness TTL in milliseconds. |
 | `CHAOS_DEFAULT_MOBILE_NICKNAME` | Optional | `s25` | Default nickname assigned to the `mobile` slot. |
-| `CHAOS_DEVICES_STATE_FILE` | Optional | `<tempdir>/chaos_devices_state.json` | Optional path for persisting enrolled device metadata across restarts. |
+| `CHAOS_DEVICES_STATE_FILE` | Optional | `<tempdir>/chaos_devices_state.json` | Optional path for persisting enrolled device metadata across restarts. On Render free-tier ephemeral storage, mount a Render persistent disk and point this variable there if state must survive restarts. |
+| `CHAOS_MAX_CAMPAIGN_LEASES` | Optional | `512` | Clamped to `16..4096`. Active unexpired lease cap enforced fail-closed by `CampaignLeaseLedger` (`503 CAMPAIGN_LEDGER_FULL`). |
+| `CHAOS_STRICT_WS_RECONNECT` | Optional | `false` | When truthy (`1`/`true`/`yes`), refuses WebSocket reconnects for a remotely disconnected slot unless the client passes `?reconnect=1` (or `"reconnect": true` in auth). Defaults to `false` for coordinated Android `?reconnect=1` rollout. |
+| `CHAOS_MAX_ACTIVE_CONNECTIONS` | Optional | `128` | Clamped to `8..1024`. Caps concurrent HTTP/WS client handlers (returning `503` when exceeded) to bound memory on `512 MB` Render containers. |
 
-## Running Unit Tests
+## Routing & Hardening Notes
+
+- **Desktop Direct WS Routing (`target_slot="desktop"`):** Blind `ChaosEnvelope v2/v3` requests targeting `desktop` require an active authenticated desktop WebSocket (`is_desktop_ws_online()`). Heartbeat-only desktop presence (`POST /devices/heartbeat`) returns `503` on `/rpc` and `/batch` (and an error result on Drive tasks). In-flight RPCs are bound to the originating `(writer, slot)` pair and isolated behind `desktop_task_lock` so desktop tasks do not block mobile `task_lock` runs.
+- **Fail-Closed Lease Ledger (`CampaignLeaseLedger`):** Tracks active unexpired leases up to `CHAOS_MAX_CAMPAIGN_LEASES` (`16..4096`, default `512`). When full, lease registration and verification fail closed with `503 CAMPAIGN_LEDGER_FULL` instead of evicting live approvals.
+- **Persistence & Async `os.fsync()` Offload:** `save_devices_state_async()` snapshots device metadata under sequence numbers, coalesces stale flushes, writes a `0o600` temp file with `os.fsync()` and atomic `os.replace()` via `asyncio.to_thread()` so disk syncs do not stall the event loop. Set `CHAOS_DEVICES_STATE_FILE` onto a Render persistent disk if device nicknames/disconnect flags must persist across free-tier restarts.
+- **Pre-Auth WS/HTTP DoS Caps:** Pre-auth WebSocket frames are capped at `4096` bytes (`15s` auth timeout). HTTP request lines/headers are capped at `16 KiB` total and `128` header lines (`414`/`431`), and total concurrent sockets are capped by `CHAOS_MAX_ACTIVE_CONNECTIONS` (`8..1024`, default `128`).
+- **Redirect Credential Hardening:** Outbound HTTP calls reject non-HTTP(S) schemes, URL userinfo, HTTPS downgrades, and cross-origin redirects (`_SafeRedirectHandler`) so bearer tokens and OAuth credentials are never forwarded across origins.
+
+## Standalone Contract & Tests
 
 ```bash
+python3 scripts/check_relay_parity.py
+python3 scripts/check_relay_parity.py --upstream <path>
 python3 -m unittest discover -s tests -v
 ```
