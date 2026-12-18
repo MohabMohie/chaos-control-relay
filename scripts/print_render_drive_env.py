@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 print_render_drive_env.py - Extract Google Drive OAuth2 credentials from local rclone.conf
-for ChaosControl Relay v1.1.0 (Render -> Environment -> "Add from .env").
+for ChaosControl Relay (Render -> Environment -> "Add from .env").
 
 Runs 100% locally on your Linux workstation using Python's standard library; makes zero
 network requests and writes zero files.
@@ -16,8 +16,8 @@ import os
 import sys
 from pathlib import Path
 
-DEFAULT_QUEUE_FOLDER_ID = "1qL_aufKwW_Fd4bmLSjfWhLkphwDLSiO8"
-DEFAULT_RESULTS_FOLDER_ID = "1ukXLk60hdinr93L9-30LLFsH3heh3IW-"
+DEFAULT_QUEUE_FOLDER_ID = "REPLACE_WITH_GDRIVE_QUEUE_FOLDER_ID"
+DEFAULT_RESULTS_FOLDER_ID = "REPLACE_WITH_GDRIVE_RESULTS_FOLDER_ID"
 
 
 def extract_drive_env_from_rclone(

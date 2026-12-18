@@ -331,8 +331,8 @@ class RelayV11Tests(unittest.IsolatedAsyncioTestCase):
     async def test_healthz_and_post_batch_with_wait_ms_and_stop_bg(self) -> None:
         code, hz = await asyncio.to_thread(_http_call, "GET", f"{self.relay_url}/healthz", None, None)
         self.assertEqual(code, 200)
-        self.assertEqual(hz.get("version"), "1.1.2")
-        self.assertEqual(relay.VERSION, "1.1.2")
+        self.assertEqual(hz.get("version"), "1.3.0")
+        self.assertEqual(relay.VERSION, "1.3.0")
 
         await self._attach_phone()
 
