@@ -453,6 +453,20 @@ def extract_chaos_envelope_v2(obj: Any) -> dict[str, Any] | None:
     return None
 
 
+def _resolve_envelope_target_slot(env: dict[str, Any]) -> str:
+    if is_chaos_envelope_v3(env):
+        raw_slot = env.get("target_slot")
+        if raw_slot is None:
+            return "mobile"
+        if not isinstance(raw_slot, str):
+            raise ValueError("ENVELOPE_MALFORMED: invalid target_slot")
+        slot = raw_slot.strip().lower()
+        if slot not in VALID_DEVICE_SLOTS:
+            raise ValueError("ENVELOPE_MALFORMED: invalid target_slot")
+        return slot
+    return "mobile"
+
+
 _ENVELOPE_ALG = "ECDSA-P256+AES-256-GCM"
 _ENVELOPE_V2_VERSION = "2.0"
 _ENVELOPE_V3_VERSION = "3.0"
@@ -1241,6 +1255,10 @@ def _require_e2ee_v2_enabled() -> bool:
     return os.environ.get("CHAOS_REQUIRE_E2EE_V2", "").strip().lower() in ("1", "true", "yes")
 
 
+def _strict_ws_reconnect_enabled() -> bool:
+    return os.environ.get("CHAOS_STRICT_WS_RECONNECT", "").strip().lower() in ("1", "true", "yes")
+
+
 def _require_strict_int(value: Any, name: str) -> int:
     if isinstance(value, bool):
         raise ValueError(f"{name} must be an integer, not boolean")
@@ -1859,15 +1877,40 @@ def _reject_mixed_envelope_fields(outer: dict[str, Any], env_v2: dict[str, Any])
             )
 
 
+def _validate_envelope_wrapper_consistency(outer: dict[str, Any], env: dict[str, Any]) -> None:
+    """Reject dual v2+v3 envelope wrappers and conflicting outer/envelope target_slot or phase."""
+    if outer.get("chaos_envelope_v2") is not None and outer.get("chaos_envelope_v3") is not None:
+        raise ValueError("Cannot supply both chaos_envelope_v2 and chaos_envelope_v3")
+    if outer is not env:
+        if "target_slot" in outer and outer["target_slot"] is not None:
+            raw_outer_slot = outer["target_slot"]
+            if not isinstance(raw_outer_slot, str):
+                raise ValueError("Conflicting outer and envelope target_slot")
+            if raw_outer_slot.strip().lower() != _resolve_envelope_target_slot(env):
+                raise ValueError("Conflicting outer and envelope target_slot")
+        if (
+            "phase" in outer
+            and outer["phase"] is not None
+            and "phase" in env
+            and env["phase"] is not None
+        ):
+            if str(outer["phase"]).strip().upper() != str(env["phase"]).strip().upper():
+                raise ValueError("Conflicting outer and envelope phase")
+
+
 def _validate_phase0_relay_payload(payload: dict[str, Any], *, slot: str | None = "mobile") -> None:
     if bool(payload.get("contains_mutations", False)):
         raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: contains_mutations=True rejected in INVESTIGATE")
+    if isinstance(payload.get("campaign_lease"), dict):
+        raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: INVESTIGATE cannot attach campaign_lease")
     _reject_forbidden_step_keys(payload, "Phase 0 payload")
     env_v2 = extract_chaos_envelope_v2(payload)
     if env_v2 is not None:
         _reject_forbidden_step_keys(env_v2, "Phase 0 envelope")
         if bool(env_v2.get("contains_mutations", False)):
             raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: INVESTIGATE envelope flagged contains_mutations")
+        if isinstance(env_v2.get("campaign_lease"), dict):
+            raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: INVESTIGATE cannot attach campaign_lease")
         if "item_groups" in env_v2:
             raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: item_groups[] rejected in INVESTIGATE")
     if _chaos_crypto is not None:
@@ -1913,11 +1956,13 @@ class RelayState:
         self.desktop_writer: asyncio.StreamWriter | None = None
         self.phone_meta: dict[str, Any] | None = None
         self.pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._pending_owners: dict[str, tuple[asyncio.StreamWriter, str]] = {}
         self.write_lock = asyncio.Lock()
         self._writer_locks: weakref.WeakKeyDictionary[asyncio.StreamWriter, asyncio.Lock] = (
             weakref.WeakKeyDictionary()
         )
         self.task_lock = asyncio.Lock()
+        self.desktop_task_lock = asyncio.Lock()
         self.bg_display_active: bool = False
         self.last_phone_activity: float = 0.0
         self.active_runs: int = 0
@@ -1979,6 +2024,10 @@ class RelayState:
     def is_mobile_online(self) -> bool:
         mob = self.devices["mobile"]
         return bool(self.phone_writer is not None and not mob.get("disconnected_by_user", False))
+
+    def is_desktop_ws_online(self) -> bool:
+        desk = self.devices["desktop"]
+        return bool(self.desktop_writer is not None and not desk.get("disconnected_by_user", False))
 
     def is_desktop_online(self, now_ms: int | None = None) -> bool:
         desk = self.devices["desktop"]
@@ -2144,33 +2193,90 @@ async def _ws_read_frame(reader: asyncio.StreamReader) -> tuple[bool, int, bytes
     return fin, opcode, bytes(data)
 
 
+async def _send_ws_frames_locked(
+    state: RelayState,
+    writer: asyncio.StreamWriter,
+    frames: list[tuple[int, bytes]],
+    timeout_s: float = WS_SEND_TIMEOUT_S,
+    pre_send_check: Callable[[], bool] | None = None,
+) -> None:
+    lock = state._writer_locks.get(writer)
+    if lock is None:
+        lock = asyncio.Lock()
+        state._writer_locks[writer] = lock
+    async with lock:
+        if writer.is_closing():
+            raise ConnectionError("WebSocket writer is closing")
+        if pre_send_check is not None and not pre_send_check():
+            raise ConnectionError("WebSocket writer no longer active")
+
+        async def _send_all() -> None:
+            for opcode, payload in frames:
+                await _ws_send_frame(writer, opcode, payload)
+
+        await asyncio.wait_for(_send_all(), timeout=timeout_s)
+
+
 async def _send_ws_frame_locked(
     state: RelayState,
     writer: asyncio.StreamWriter,
     opcode: int,
     payload: bytes,
     timeout_s: float = WS_SEND_TIMEOUT_S,
+    pre_send_check: Callable[[], bool] | None = None,
 ) -> None:
-    if writer.is_closing():
-        raise ConnectionError("WebSocket writer is closing")
-    lock = state._writer_locks.get(writer)
-    if lock is None:
-        lock = asyncio.Lock()
-        state._writer_locks[writer] = lock
-    async with lock:
-        await asyncio.wait_for(_ws_send_frame(writer, opcode, payload), timeout=timeout_s)
+    await _send_ws_frames_locked(
+        state,
+        writer,
+        [(opcode, payload)],
+        timeout_s=timeout_s,
+        pre_send_check=pre_send_check,
+    )
 
 
-async def send_phone_action(
+def _fail_pending_for_writer(state: RelayState, writer: asyncio.StreamWriter, error_msg: str) -> None:
+    req_ids = [
+        req_id
+        for req_id, (owner_writer, _slot) in list(state._pending_owners.items())
+        if owner_writer is writer
+    ]
+    for req_id in req_ids:
+        state._pending_owners.pop(req_id, None)
+        fut = state.pending.pop(req_id, None)
+        if fut is not None and not fut.done():
+            fut.set_result({"ok": False, "error": error_msg})
+
+
+def _fail_pending_for_slot(state: RelayState, slot: str, error_msg: str) -> None:
+    req_ids = [
+        req_id
+        for req_id, (_owner_writer, owner_slot) in list(state._pending_owners.items())
+        if owner_slot == slot
+    ]
+    for req_id in req_ids:
+        state._pending_owners.pop(req_id, None)
+        fut = state.pending.pop(req_id, None)
+        if fut is not None and not fut.done():
+            fut.set_result({"ok": False, "error": error_msg})
+
+
+async def send_slot_action(
     state: RelayState,
+    slot: str,
     payload: dict[str, Any],
     timeout_s: float = 20.0,
     max_timeout_s: float = 60.0,
 ) -> dict[str, Any]:
-    """Send a single JSON action command (or blind ChaosEnvelope v2/v3) to the connected Android phone."""
-    target_writer = state.phone_writer
-    if target_writer is None:
-        return {"ok": False, "error": PHONE_DISCONNECTED_MSG}
+    """Send a single JSON action command (or blind ChaosEnvelope v2/v3) to the connected device slot."""
+    if slot not in VALID_DEVICE_SLOTS:
+        return {"ok": False, "error": f"Invalid slot {slot!r}"}
+
+    is_mobile = slot == "mobile"
+    disc_msg = PHONE_DISCONNECTED_MSG if is_mobile else DESKTOP_DISCONNECTED_MSG
+    label = "Phone" if is_mobile else "Desktop"
+    target_writer = state.phone_writer if is_mobile else state.desktop_writer
+    if target_writer is None or state.devices[slot].get("disconnected_by_user", False):
+        return {"ok": False, "error": disc_msg}
 
     eff_timeout = max(1.0, min(max_timeout_s, float(timeout_s)))
     if "timeout_ms" in payload and not isinstance(payload["timeout_ms"], bool):
@@ -2184,28 +2290,56 @@ async def send_phone_action(
     req_id = str(uuid.uuid4())
     fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
     state.pending[req_id] = fut
+    state._pending_owners[req_id] = (target_writer, slot)
     try:
-        if state.phone_writer is not target_writer:
-            raise ConnectionError(PHONE_DISCONNECTED_MSG)
+        cur_writer = state.phone_writer if is_mobile else state.desktop_writer
+        if cur_writer is not target_writer or state.devices[slot].get("disconnected_by_user", False):
+            raise ConnectionError(disc_msg)
         frame = json.dumps({"type": "rpc", "id": req_id, "payload": payload}).encode("utf-8")
-        await _send_ws_frame_locked(state, target_writer, 1, frame)
-        state.last_phone_activity = time.monotonic()
+        await _send_ws_frame_locked(
+            state,
+            target_writer,
+            1,
+            frame,
+            pre_send_check=lambda: (
+                (state.phone_writer if is_mobile else state.desktop_writer) is target_writer
+                and not state.devices[slot].get("disconnected_by_user", False)
+                and not fut.done()
+            ),
+        )
+        if is_mobile:
+            state.last_phone_activity = time.monotonic()
         res = await asyncio.wait_for(fut, timeout=eff_timeout)
-        state.last_phone_activity = time.monotonic()
-        state.devices["mobile"]["last_seen_ms"] = state.now_ms()
-        if isinstance(res, dict) and res.get("ok") is True:
-            cmd_name = payload.get("cmd")
-            if cmd_name == "start_bg":
-                state.bg_display_active = True
-            elif cmd_name == "stop_bg":
-                state.bg_display_active = False
+        cur_writer = state.phone_writer if is_mobile else state.desktop_writer
+        if cur_writer is target_writer:
+            state.devices[slot]["last_seen_ms"] = state.now_ms()
+            if is_mobile:
+                state.last_phone_activity = time.monotonic()
+        if is_mobile:
+            if isinstance(res, dict) and res.get("ok") is True:
+                cmd_name = payload.get("cmd")
+                if cmd_name == "start_bg":
+                    state.bg_display_active = True
+                elif cmd_name == "stop_bg":
+                    state.bg_display_active = False
         return res
     except asyncio.TimeoutError:
-        return {"ok": False, "error": f"Phone RPC timed out after {eff_timeout:.1f}s"}
+        return {"ok": False, "error": f"{label} RPC timed out after {eff_timeout:.1f}s"}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
     finally:
         state.pending.pop(req_id, None)
+        state._pending_owners.pop(req_id, None)
+
+
+async def send_phone_action(
+    state: RelayState,
+    payload: dict[str, Any],
+    timeout_s: float = 20.0,
+    max_timeout_s: float = 60.0,
+) -> dict[str, Any]:
+    """Send a single JSON action command (or blind ChaosEnvelope v2/v3) to the connected Android phone."""
+    return await send_slot_action(state, "mobile", payload, timeout_s=timeout_s, max_timeout_s=max_timeout_s)
 
 
 def _redact_large_fields(res: dict[str, Any]) -> dict[str, Any]:
@@ -3131,14 +3265,27 @@ async def _execute_drive_task_payload(
     task_id: str,
     task_doc: dict[str, Any],
 ) -> dict[str, Any]:
-    state.active_runs += 1
+    counted_run = False
     try:
         # Blind E2EE ChaosEnvelope v2/v3 pass-through (+ optional edge ECDSA signature check)
         env_v2 = extract_chaos_envelope_v2(task_doc)
         if env_v2 is not None:
-            _reject_mixed_envelope_fields(task_doc, env_v2)
+            try:
+                _validate_envelope_wrapper_consistency(task_doc, env_v2)
+                _reject_mixed_envelope_fields(task_doc, env_v2)
+                target_slot = _resolve_envelope_target_slot(env_v2)
+            except ValueError as exc:
+                return {
+                    "task_id": task_id,
+                    "status": "error",
+                    "summary": f"Blind relay pre-admission rejected envelope: {exc}",
+                    "steps_executed": 0,
+                    "approvals_during_execution": 0,
+                    "approvals_after_execution": 0,
+                    "completed_at": datetime.now(timezone.utc).isoformat(),
+                }
             edge_info = await asyncio.to_thread(verify_blind_envelope_at_edge, env_v2, now_ms=state.now_ms())
-            env_phase = str(env_v2.get("phase") or edge_info.get("phase") or "").strip().upper()
+            env_phase = str(env_v2.get("phase") or edge_info.get("phase") or task_doc.get("phase") or "").strip().upper()
             if env_phase == "INVESTIGATE" and (
                 bool(task_doc.get("contains_mutations", False)) or bool(env_v2.get("contains_mutations", False))
             ):
@@ -3152,12 +3299,46 @@ async def _execute_drive_task_payload(
                     "approvals_after_execution": 0,
                     "completed_at": datetime.now(timezone.utc).isoformat(),
                 }
+            if env_phase == "INVESTIGATE" and (
+                isinstance(task_doc.get("campaign_lease"), dict) or isinstance(env_v2.get("campaign_lease"), dict)
+            ):
+                return {
+                    "task_id": task_id,
+                    "status": "error",
+                    "error_code": "PHASE0_MUTATION_FORBIDDEN",
+                    "summary": "PHASE0_MUTATION_FORBIDDEN: INVESTIGATE cannot attach campaign_lease",
+                    "steps_executed": 0,
+                    "approvals_during_execution": 0,
+                    "approvals_after_execution": 0,
+                    "completed_at": datetime.now(timezone.utc).isoformat(),
+                }
+            is_desktop = target_slot == "desktop"
+            if is_desktop and not state.is_desktop_ws_online():
+                return {
+                    "task_id": task_id,
+                    "status": "error",
+                    "summary": DESKTOP_DISCONNECTED_MSG,
+                    "steps_executed": 0,
+                    "approvals_during_execution": 0,
+                    "approvals_after_execution": 0,
+                    "completed_at": datetime.now(timezone.utc).isoformat(),
+                }
+            if not is_desktop and not state.is_mobile_online():
+                return {
+                    "task_id": task_id,
+                    "status": "error",
+                    "summary": PHONE_DISCONNECTED_MSG,
+                    "steps_executed": 0,
+                    "approvals_during_execution": 0,
+                    "approvals_after_execution": 0,
+                    "completed_at": datetime.now(timezone.utc).isoformat(),
+                }
             if isinstance(env_v2.get("campaign_lease"), dict):
                 try:
                     env_sid = _resolve_envelope_session_id(task_doc, env_v2)
                     state.campaign_ledger.register_or_verify_wave(
                         env_v2["campaign_lease"],
-                        device_id="mobile",
+                        device_id=target_slot,
                         session_id=env_sid,
                         now_ms=state.now_ms(),
                         source="drive",
@@ -3174,25 +3355,44 @@ async def _execute_drive_task_payload(
                         "approvals_after_execution": 0,
                         "completed_at": datetime.now(timezone.utc).isoformat(),
                     }
-            async with state.task_lock:
-                phone_res = await send_phone_action(state, env_v2, timeout_s=30.0)
-            ok = bool(phone_res.get("ok", False))
+            if is_desktop:
+                async with state.desktop_task_lock:
+                    slot_res = await send_slot_action(state, "desktop", env_v2, timeout_s=30.0)
+            else:
+                state.active_runs += 1
+                counted_run = True
+                async with state.task_lock:
+                    slot_res = await send_slot_action(state, "mobile", env_v2, timeout_s=30.0)
+            ok = bool(slot_res.get("ok", False))
             return {
                 "task_id": task_id,
                 "status": "completed" if ok else "error",
                 "summary": (
-                    "Executed blind E2EE ChaosEnvelope v2 on sealed phone."
+                    (
+                        "Executed blind E2EE ChaosEnvelope v3 on sealed desktop."
+                        if is_desktop
+                        else "Executed blind E2EE ChaosEnvelope v2 on sealed phone."
+                    )
                     if ok
-                    else str(phone_res.get("error") or "Sealed phone rejected ChaosEnvelope v2.")
+                    else str(
+                        slot_res.get("error")
+                        or (
+                            "Sealed desktop rejected ChaosEnvelope v3."
+                            if is_desktop
+                            else "Sealed phone rejected ChaosEnvelope v2."
+                        )
+                    )
                 ),
-                "steps_executed": int(phone_res.get("steps_executed", 1 if ok else 0)),
-                "output": phone_res,
+                "steps_executed": int(slot_res.get("steps_executed", 1 if ok else 0)),
+                "output": slot_res,
                 "e2ee_v2": True,
                 "approvals_during_execution": 0,
                 "approvals_after_execution": 0,
                 "completed_at": datetime.now(timezone.utc).isoformat(),
             }
 
+        state.active_runs += 1
+        counted_run = True
         if _require_e2ee_v2_enabled():
             return {
                 "task_id": task_id,
@@ -3200,6 +3400,16 @@ async def _execute_drive_task_payload(
                 "summary": "CHAOS_REQUIRE_E2EE_V2 is enabled: unencrypted task payloads are rejected.",
                 "steps_executed": 0,
                 "output": None,
+                "completed_at": datetime.now(timezone.utc).isoformat(),
+            }
+        if not state.is_mobile_online():
+            return {
+                "task_id": task_id,
+                "status": "error",
+                "summary": PHONE_DISCONNECTED_MSG,
+                "steps_executed": 0,
+                "approvals_during_execution": 0,
+                "approvals_after_execution": 0,
                 "completed_at": datetime.now(timezone.utc).isoformat(),
             }
 
@@ -3425,7 +3635,8 @@ async def _execute_drive_task_payload(
             out_doc["error_code"] = goal_error_code
         return out_doc
     finally:
-        state.active_runs = max(0, state.active_runs - 1)
+        if counted_run:
+            state.active_runs = max(0, state.active_runs - 1)
 
 
 def _drive_credentials() -> tuple[str, str, str] | None:
@@ -3464,7 +3675,7 @@ async def process_drive_queue_once(
     drive_client: DriveOAuthClient | None = None,
 ) -> int:
     """Perform one active Google Drive task queue check if phone is connected and creds are set."""
-    if state.phone_writer is None:
+    if not (state.is_mobile_online() or state.is_desktop_ws_online()):
         return 0
     creds = _drive_credentials()
     if creds is None:
@@ -3508,7 +3719,7 @@ async def process_drive_queue_once(
 
     processed = 0
     for fmeta in files:
-        if state.phone_writer is None:
+        if not (state.is_mobile_online() or state.is_desktop_ws_online()):
             break
         file_id = str(fmeta.get("id") or "").strip()
         file_name = str(fmeta.get("name") or "").strip()
@@ -3590,7 +3801,7 @@ async def drive_task_worker(state: RelayState, poll_interval_s: float = 3.0) -> 
     client = DriveOAuthClient()
     while True:
         try:
-            if state.phone_writer is not None and _drive_credentials() is not None:
+            if (state.is_mobile_online() or state.is_desktop_ws_online()) and _drive_credentials() is not None:
                 await process_drive_queue_once(state, drive_client=client)
         except asyncio.CancelledError:
             raise
@@ -3681,11 +3892,26 @@ async def _handle_ws(
     writer: asyncio.StreamWriter,
     raw_target: str = "/ws",
 ) -> None:
-    qs = urllib.parse.parse_qs(urllib.parse.urlsplit(raw_target).query)
+    qs = urllib.parse.parse_qs(urllib.parse.urlsplit(raw_target).query, keep_blank_values=True)
     q_slot = (qs.get("slot", [""])[0] or "").strip().lower()
     q_nick = (qs.get("nickname", [""])[0] or "").strip()
     q_plat = (qs.get("platform", [""])[0] or "").strip().lower()
     q_override = (qs.get("nickname_override", [""])[0] or "").strip().lower() in ("1", "true", "yes")
+    q_reconnect: bool | None = None
+    q_reconnect_error: str | None = None
+    if "reconnect" in qs:
+        q_rec_vals = qs["reconnect"]
+        if len(q_rec_vals) > 1:
+            q_reconnect_error = "Invalid reconnect query parameter"
+        else:
+            q_rec_norm = q_rec_vals[0].strip().lower()
+            if q_rec_norm in ("1", "true", "yes"):
+                q_reconnect = True
+            elif q_rec_norm in ("0", "false", "no"):
+                q_reconnect = False
+            else:
+                q_reconnect_error = "Invalid reconnect query parameter"
+    explicit_reconnect: bool | None = None
 
     sec_key = headers.get("sec-websocket-key", "")
     accept = base64.b64encode(hashlib.sha1((sec_key + WS_GUID).encode("ascii")).digest()).decode("ascii")
@@ -3801,7 +4027,32 @@ async def _handle_ws(
                         json.dumps({"type": "error", "error": "HMAC mismatch"}).encode("utf-8"),
                     )
                     break
-                authed = True
+                if q_reconnect_error is not None:
+                    await _send_ws_frame_locked(
+                        state,
+                        writer,
+                        0x1,
+                        json.dumps({"type": "error", "error": q_reconnect_error}).encode("utf-8"),
+                    )
+                    break
+                if "reconnect" in msg:
+                    if not isinstance(msg["reconnect"], bool):
+                        await _send_ws_frame_locked(
+                            state,
+                            writer,
+                            0x1,
+                            json.dumps({"type": "error", "error": "Invalid reconnect flag"}).encode("utf-8"),
+                        )
+                        break
+                    if q_reconnect is not None and q_reconnect != msg["reconnect"]:
+                        await _send_ws_frame_locked(
+                            state,
+                            writer,
+                            0x1,
+                            json.dumps({"type": "error", "error": "Conflicting reconnect flag"}).encode("utf-8"),
+                        )
+                        break
+                explicit_reconnect = msg["reconnect"] if "reconnect" in msg else q_reconnect
                 msg_slot = str(msg.get("slot") or q_slot or "mobile").strip().lower()
                 ws_slot = "desktop" if msg_slot == "desktop" else "mobile"
                 cand_nick = str(msg.get("nickname") or q_nick or "").strip()
@@ -3810,46 +4061,77 @@ async def _handle_ws(
                 caps = msg.get("capabilities") if isinstance(msg.get("capabilities"), list) else None
                 override = bool(msg.get("nickname_override", False)) or q_override
 
+                rejected_disconnect = False
+                eff_nick = ""
                 async with state.write_lock:
-                    if ws_slot == "mobile":
-                        if state.phone_writer and state.phone_writer is not writer:
-                            try:
-                                state.phone_writer.close()
-                            except Exception:
-                                pass
-                        state.phone_writer = writer
-                        eff_nick = _apply_ws_device_metadata(
-                            state,
-                            slot="mobile",
-                            candidate_nick=cand_nick,
-                            platform="android",
-                            device_id=dev_id,
-                            capabilities=caps,
-                            nickname_override=override,
-                        )
-                        state.phone_meta = {
-                            "device": msg.get("device", "Android"),
-                            "sdk": msg.get("sdk", 0),
-                            "nickname": eff_nick,
-                            "slot": "mobile",
-                        }
+                    if state.devices[ws_slot].get("disconnected_by_user", False) and (
+                        explicit_reconnect is False
+                        or (explicit_reconnect is None and _strict_ws_reconnect_enabled())
+                    ):
+                        rejected_disconnect = True
                     else:
-                        if state.desktop_writer and state.desktop_writer is not writer:
-                            try:
-                                state.desktop_writer.close()
-                            except Exception:
-                                pass
-                        state.desktop_writer = writer
-                        eff_nick = _apply_ws_device_metadata(
-                            state,
-                            slot="desktop",
-                            candidate_nick=cand_nick,
-                            platform=plat,
-                            device_id=dev_id,
-                            capabilities=caps,
-                            nickname_override=override,
-                        )
-                    state.save_devices_state()
+                        if ws_slot == "mobile":
+                            old_w = state.phone_writer
+                            if old_w is not None and old_w is not writer:
+                                _fail_pending_for_writer(state, old_w, "Phone replaced by new connection")
+                                try:
+                                    old_w.close()
+                                except Exception:
+                                    pass
+                            state.phone_writer = writer
+                            eff_nick = _apply_ws_device_metadata(
+                                state,
+                                slot="mobile",
+                                candidate_nick=cand_nick,
+                                platform="android",
+                                device_id=dev_id,
+                                capabilities=caps,
+                                nickname_override=override,
+                            )
+                            state.phone_meta = {
+                                "device": msg.get("device", "Android"),
+                                "sdk": msg.get("sdk", 0),
+                                "nickname": eff_nick,
+                                "slot": "mobile",
+                            }
+                        else:
+                            old_w = state.desktop_writer
+                            if old_w is not None and old_w is not writer:
+                                _fail_pending_for_writer(state, old_w, "Desktop replaced by new connection")
+                                try:
+                                    old_w.close()
+                                except Exception:
+                                    pass
+                            state.desktop_writer = writer
+                            eff_nick = _apply_ws_device_metadata(
+                                state,
+                                slot="desktop",
+                                candidate_nick=cand_nick,
+                                platform=plat,
+                                device_id=dev_id,
+                                capabilities=caps,
+                                nickname_override=override,
+                            )
+                        state.save_devices_state()
+                        authed = True
+                if rejected_disconnect:
+                    await _send_ws_frame_locked(
+                        state,
+                        writer,
+                        0x1,
+                        json.dumps(
+                            {
+                                "event": "remote_disconnect",
+                                "slot": ws_slot,
+                                "reason": "disconnected_by_user",
+                            }
+                        ).encode("utf-8"),
+                    )
+                    try:
+                        await _send_ws_frame_locked(state, writer, 0x8, b"")
+                    except Exception:
+                        pass
+                    break
                 await _send_ws_frame_locked(
                     state,
                     writer,
@@ -3883,8 +4165,20 @@ async def _handle_ws(
                 if hello_slot == "mobile" and isinstance(state.phone_meta, dict):
                     state.phone_meta["nickname"] = eff_nick
                 state.save_devices_state()
-            elif mtype == "rpc_result" and authed and state.phone_writer is writer:
-                fut = state.pending.pop(str(msg.get("id", "")), None)
+            elif (
+                mtype == "rpc_result"
+                and authed
+                and (
+                    (ws_slot == "mobile" and state.phone_writer is writer)
+                    or (ws_slot == "desktop" and state.desktop_writer is writer)
+                )
+            ):
+                req_id = str(msg.get("id", ""))
+                owner = state._pending_owners.get(req_id)
+                if owner is None or owner != (writer, ws_slot):
+                    continue
+                state._pending_owners.pop(req_id, None)
+                fut = state.pending.pop(req_id, None)
                 if fut and not fut.done():
                     raw_res = msg.get("result")
                     if isinstance(raw_res, dict):
@@ -3898,12 +4192,10 @@ async def _handle_ws(
             state.phone_writer = None
             state.phone_meta = None
             state.bg_display_active = False
-            for fut in list(state.pending.values()):
-                if not fut.done():
-                    fut.set_result({"ok": False, "error": "Phone disconnected mid-RPC"})
-            state.pending.clear()
+            _fail_pending_for_writer(state, writer, "Phone disconnected mid-RPC")
         if state.desktop_writer is writer:
             state.desktop_writer = None
+            _fail_pending_for_writer(state, writer, "Desktop disconnected mid-RPC")
         state._writer_locks.pop(writer, None)
         writer.close()
 
@@ -3963,6 +4255,14 @@ async def _handle_devices_heartbeat(
         return
 
     rec = state.devices[slot]
+    if "reconnect" in body and not isinstance(body["reconnect"], bool):
+        await _send_http_json(
+            writer,
+            400,
+            "Bad Request",
+            {"ok": False, "error": "Invalid reconnect flag"},
+        )
+        return
     reconnect = bool(body.get("reconnect", False))
     now_ms = state.now_ms()
 
@@ -4187,41 +4487,34 @@ async def _handle_devices_disconnect(
         return
 
     # action == "disconnect"
-    rec["disconnected_by_user"] = True
     evt_bytes = json.dumps({"event": "remote_disconnect", "slot": slot}).encode("utf-8")
+    target_w: asyncio.StreamWriter | None = None
+    async with state.write_lock:
+        rec["disconnected_by_user"] = True
+        if slot == "mobile":
+            target_w = state.phone_writer
+            state.phone_writer = None
+            state.phone_meta = None
+            state.bg_display_active = False
+            if target_w is not None:
+                _fail_pending_for_writer(state, target_w, "Mobile device disconnected by user")
+            _fail_pending_for_slot(state, "mobile", "Mobile device disconnected by user")
+        else:
+            target_w = state.desktop_writer
+            state.desktop_writer = None
+            if target_w is not None:
+                _fail_pending_for_writer(state, target_w, "Desktop device disconnected by user")
+            _fail_pending_for_slot(state, "desktop", "Desktop device disconnected by user")
 
-    if slot == "mobile":
-        w = state.phone_writer
-        state.phone_writer = None
-        state.phone_meta = None
-        state.bg_display_active = False
-        for fut in list(state.pending.values()):
-            if not fut.done():
-                fut.set_result({"ok": False, "error": "Mobile device disconnected by user"})
-        state.pending.clear()
-        if w is not None:
-            try:
-                await _send_ws_frame_locked(state, w, 0x1, evt_bytes)
-                await _send_ws_frame_locked(state, w, 0x8, b"")
-            except Exception:
-                pass
-            try:
-                w.close()
-            except Exception:
-                pass
-    else:
-        dw = state.desktop_writer
-        state.desktop_writer = None
-        if dw is not None:
-            try:
-                await _send_ws_frame_locked(state, dw, 0x1, evt_bytes)
-                await _send_ws_frame_locked(state, dw, 0x8, b"")
-            except Exception:
-                pass
-            try:
-                dw.close()
-            except Exception:
-                pass
+    if target_w is not None:
+        try:
+            await _send_ws_frames_locked(state, target_w, [(0x1, evt_bytes), (0x8, b"")])
+        except Exception:
+            pass
+        try:
+            target_w.close()
+        except Exception:
+            pass
 
     state.save_devices_state()
     if _drive_credentials() is not None:
@@ -4236,7 +4529,7 @@ async def _handle_devices_disconnect(
             "ok": True,
             "slot": slot,
             "action": "disconnect",
-            "disconnected_by_user": True,
+            "disconnected_by_user": bool(rec.get("disconnected_by_user", False)),
             "relay_version": RELAY_VERSION,
             "server_time_ms": now_ms,
             "devices": state.snapshot_devices(now_ms=now_ms),
@@ -4401,8 +4694,19 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Bad JSON: {exc}"})
                 return
             lease_obj = body.get("campaign_lease") if isinstance(body.get("campaign_lease"), dict) else body
-            raw_dev_id = str(body.get("device_id") or "mobile").strip().lower()
-            device_id = "desktop" if raw_dev_id == "desktop" else "mobile"
+            raw_dev = body.get("device_id")
+            if raw_dev is None:
+                device_id = "mobile"
+            elif isinstance(raw_dev, str) and raw_dev.strip().lower() in VALID_DEVICE_SLOTS:
+                device_id = raw_dev.strip().lower()
+            else:
+                await _send_http_json(
+                    writer,
+                    400,
+                    "Bad Request",
+                    {"ok": False, "error": f"Invalid device_id {raw_dev!r}; expected 'mobile' or 'desktop'."},
+                )
+                return
             session_id = str(body.get("session_id") or "")
             try:
                 rec = state.campaign_ledger.register_or_verify_wave(
@@ -4435,13 +4739,25 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             req_phase = str(payload.get("phase") or "").strip().upper()
             if req_phase == "INVESTIGATE":
                 try:
-                    _validate_phase0_relay_payload(payload, slot="mobile")
+                    inv_env = extract_chaos_envelope_v2(payload)
+                    if inv_env is not None:
+                        _validate_envelope_wrapper_consistency(payload, inv_env)
+                    inv_slot = _resolve_envelope_target_slot(inv_env) if inv_env is not None else "mobile"
+                    _validate_phase0_relay_payload(payload, slot=inv_slot)
                 except Phase0MutationForbiddenError as exc:
                     await _send_http_json(
                         writer,
                         403,
                         "Forbidden",
                         {"ok": False, "error_code": "PHASE0_MUTATION_FORBIDDEN", "error": str(exc)},
+                    )
+                    return
+                except ValueError as exc:
+                    await _send_http_json(
+                        writer,
+                        403,
+                        "Forbidden",
+                        {"ok": False, "error": f"Blind relay pre-admission rejected envelope: {exc}"},
                     )
                     return
 
@@ -4458,38 +4774,43 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": "Invalid timeout_ms"})
                 return
 
-            env_v3 = extract_chaos_envelope_v3(payload)
-            if env_v3 is not None and str(env_v3.get("target_slot") or "").strip().lower() == "desktop":
-                if not state.is_desktop_online():
-                    await _send_http_json(
-                        writer,
-                        503,
-                        "Unavailable",
-                        {"ok": False, "error": DESKTOP_DISCONNECTED_MSG},
-                    )
-                    return
-
+            target_slot = "mobile"
             env_v2 = extract_chaos_envelope_v2(payload)
             if env_v2 is not None:
                 try:
+                    _validate_envelope_wrapper_consistency(payload, env_v2)
                     _reject_mixed_envelope_fields(payload, env_v2)
+                    target_slot = _resolve_envelope_target_slot(env_v2)
                     edge_meta = await asyncio.to_thread(verify_blind_envelope_at_edge, env_v2, now_ms=state.now_ms())
-                    env_phase = str(env_v2.get("phase") or edge_meta.get("phase") or "").strip().upper()
+                    env_phase = str(env_v2.get("phase") or edge_meta.get("phase") or payload.get("phase") or "").strip().upper()
                     if env_phase == "INVESTIGATE" and (
                         bool(payload.get("contains_mutations", False)) or bool(env_v2.get("contains_mutations", False))
                     ):
                         raise Phase0MutationForbiddenError(
                             "PHASE0_MUTATION_FORBIDDEN: INVESTIGATE envelope flagged contains_mutations"
                         )
+                    if env_phase == "INVESTIGATE" and (
+                        isinstance(payload.get("campaign_lease"), dict)
+                        or isinstance(env_v2.get("campaign_lease"), dict)
+                    ):
+                        raise Phase0MutationForbiddenError(
+                            "PHASE0_MUTATION_FORBIDDEN: INVESTIGATE cannot attach campaign_lease"
+                        )
                 except Exception as exc:
-                    await _send_http_json(
-                        writer,
-                        403,
-                        "Forbidden",
-                        {"ok": False, "error": f"Blind relay pre-admission rejected envelope: {exc}"},
-                    )
+                    err_body: dict[str, Any] = {
+                        "ok": False,
+                        "error": f"Blind relay pre-admission rejected envelope: {exc}",
+                    }
+                    err_code = getattr(exc, "code", None)
+                    if err_code:
+                        err_body["error_code"] = err_code
+                    await _send_http_json(writer, 403, "Forbidden", err_body)
                     return
-                if not state.is_mobile_online():
+                if target_slot == "desktop":
+                    if not state.is_desktop_ws_online():
+                        await _send_http_json(writer, 503, "Unavailable", {"ok": False, "error": DESKTOP_DISCONNECTED_MSG})
+                        return
+                elif not state.is_mobile_online():
                     await _send_http_json(writer, 503, "Unavailable", {"ok": False, "error": PHONE_DISCONNECTED_MSG})
                     return
                 if isinstance(env_v2.get("campaign_lease"), dict):
@@ -4497,7 +4818,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         env_sid = _resolve_envelope_session_id(payload, env_v2)
                         state.campaign_ledger.verify_active_step_lease(
                             env_v2["campaign_lease"],
-                            device_id="mobile",
+                            device_id=target_slot,
                             session_id=env_sid,
                             now_ms=state.now_ms(),
                         )
@@ -4600,7 +4921,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 action_payload = payload
 
             timeout_s = min(30.0, max(3.0, parsed_timeout_ms / 1000.0))
-            result = await send_phone_action(state, action_payload, timeout_s=timeout_s, max_timeout_s=30.0)
+            result = await send_slot_action(state, target_slot, action_payload, timeout_s=timeout_s, max_timeout_s=30.0)
             await _send_http_json(writer, 200, "OK", result)
             return
 
@@ -4614,7 +4935,11 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             req_phase = str(body.get("phase") or "").strip().upper()
             if req_phase == "INVESTIGATE":
                 try:
-                    _validate_phase0_relay_payload(body, slot="mobile")
+                    inv_env = extract_chaos_envelope_v2(body)
+                    if inv_env is not None:
+                        _validate_envelope_wrapper_consistency(body, inv_env)
+                    inv_slot = _resolve_envelope_target_slot(inv_env) if inv_env is not None else "mobile"
+                    _validate_phase0_relay_payload(body, slot=inv_slot)
                 except Phase0MutationForbiddenError as exc:
                     await _send_http_json(
                         writer,
@@ -4623,31 +4948,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         {"ok": False, "error_code": "PHASE0_MUTATION_FORBIDDEN", "error": str(exc)},
                     )
                     return
-
-            env_v3 = extract_chaos_envelope_v3(body)
-            if env_v3 is not None and str(env_v3.get("target_slot") or "").strip().lower() == "desktop":
-                if not state.is_desktop_online():
-                    await _send_http_json(
-                        writer,
-                        503,
-                        "Unavailable",
-                        {"ok": False, "error": DESKTOP_DISCONNECTED_MSG},
-                    )
-                    return
-
-            env_v2 = extract_chaos_envelope_v2(body)
-            if env_v2 is not None:
-                try:
-                    _reject_mixed_envelope_fields(body, env_v2)
-                    edge_meta = await asyncio.to_thread(verify_blind_envelope_at_edge, env_v2, now_ms=state.now_ms())
-                    env_phase = str(env_v2.get("phase") or edge_meta.get("phase") or "").strip().upper()
-                    if env_phase == "INVESTIGATE" and (
-                        bool(body.get("contains_mutations", False)) or bool(env_v2.get("contains_mutations", False))
-                    ):
-                        raise Phase0MutationForbiddenError(
-                            "PHASE0_MUTATION_FORBIDDEN: INVESTIGATE envelope flagged contains_mutations"
-                        )
-                except Exception as exc:
+                except ValueError as exc:
                     await _send_http_json(
                         writer,
                         403,
@@ -4655,7 +4956,43 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         {"ok": False, "error": f"Blind relay pre-admission rejected envelope: {exc}"},
                     )
                     return
-                if not state.is_mobile_online():
+
+            env_v2 = extract_chaos_envelope_v2(body)
+            if env_v2 is not None:
+                try:
+                    _validate_envelope_wrapper_consistency(body, env_v2)
+                    _reject_mixed_envelope_fields(body, env_v2)
+                    target_slot = _resolve_envelope_target_slot(env_v2)
+                    edge_meta = await asyncio.to_thread(verify_blind_envelope_at_edge, env_v2, now_ms=state.now_ms())
+                    env_phase = str(env_v2.get("phase") or edge_meta.get("phase") or body.get("phase") or "").strip().upper()
+                    if env_phase == "INVESTIGATE" and (
+                        bool(body.get("contains_mutations", False)) or bool(env_v2.get("contains_mutations", False))
+                    ):
+                        raise Phase0MutationForbiddenError(
+                            "PHASE0_MUTATION_FORBIDDEN: INVESTIGATE envelope flagged contains_mutations"
+                        )
+                    if env_phase == "INVESTIGATE" and (
+                        isinstance(body.get("campaign_lease"), dict)
+                        or isinstance(env_v2.get("campaign_lease"), dict)
+                    ):
+                        raise Phase0MutationForbiddenError(
+                            "PHASE0_MUTATION_FORBIDDEN: INVESTIGATE cannot attach campaign_lease"
+                        )
+                except Exception as exc:
+                    err_body: dict[str, Any] = {
+                        "ok": False,
+                        "error": f"Blind relay pre-admission rejected envelope: {exc}",
+                    }
+                    err_code = getattr(exc, "code", None)
+                    if err_code:
+                        err_body["error_code"] = err_code
+                    await _send_http_json(writer, 403, "Forbidden", err_body)
+                    return
+                if target_slot == "desktop":
+                    if not state.is_desktop_ws_online():
+                        await _send_http_json(writer, 503, "Unavailable", {"ok": False, "error": DESKTOP_DISCONNECTED_MSG})
+                        return
+                elif not state.is_mobile_online():
                     await _send_http_json(writer, 503, "Unavailable", {"ok": False, "error": PHONE_DISCONNECTED_MSG})
                     return
                 if isinstance(env_v2.get("campaign_lease"), dict):
@@ -4663,7 +5000,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         env_sid = _resolve_envelope_session_id(body, env_v2)
                         state.campaign_ledger.register_or_verify_wave(
                             env_v2["campaign_lease"],
-                            device_id="mobile",
+                            device_id=target_slot,
                             session_id=env_sid,
                             now_ms=state.now_ms(),
                             source="batch",
@@ -4685,12 +5022,16 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                             {"ok": False, "error": f"Blind relay pre-admission rejected envelope: {exc}"},
                         )
                         return
-                state.active_runs += 1
-                try:
-                    async with state.task_lock:
-                        result = await send_phone_action(state, env_v2, timeout_s=30.0)
-                finally:
-                    state.active_runs = max(0, state.active_runs - 1)
+                if target_slot == "desktop":
+                    async with state.desktop_task_lock:
+                        result = await send_slot_action(state, "desktop", env_v2, timeout_s=30.0)
+                else:
+                    state.active_runs += 1
+                    try:
+                        async with state.task_lock:
+                            result = await send_slot_action(state, "mobile", env_v2, timeout_s=30.0)
+                    finally:
+                        state.active_runs = max(0, state.active_runs - 1)
                 await _send_http_json(writer, 200, "OK", result)
                 return
 
@@ -5021,6 +5362,7 @@ async def _shutdown_relay_state(state: RelayState) -> None:
         if not fut.done():
             fut.set_result({"ok": False, "error": "Relay shutting down"})
     state.pending.clear()
+    state._pending_owners.clear()
     writers = [w for w in (state.phone_writer, state.desktop_writer) if w is not None]
     state.phone_writer = None
     state.desktop_writer = None
