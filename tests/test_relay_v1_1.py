@@ -219,6 +219,8 @@ class MockGoogleApisServer:
                                     "id": fid,
                                     "name": name,
                                     "createdTime": fobj["createdTime"],
+                                    "shared": fobj.get("shared", False),
+                                    "ownedByMe": fobj.get("ownedByMe", True),
                                 })
                     matched.sort(key=lambda x: x["createdTime"])
                     self._send_json(200, {"files": matched})
@@ -539,8 +541,10 @@ class RelayV11Tests(unittest.IsolatedAsyncioTestCase):
         os.environ["GDRIVE_CLIENT_SECRET"] = "GOCSPX-mock-secret"
         os.environ["GDRIVE_REFRESH_TOKEN"] = "1//0mock-refresh-token"
 
-        queue_folder = relay.DEFAULT_GDRIVE_QUEUE_FOLDER_ID
-        results_folder = relay.DEFAULT_GDRIVE_RESULTS_FOLDER_ID
+        queue_folder = "mock-queue-folder-id"
+        results_folder = "mock-results-folder-id"
+        os.environ["GDRIVE_QUEUE_FOLDER_ID"] = queue_folder
+        os.environ["GDRIVE_RESULTS_FOLDER_ID"] = results_folder
 
         drive_steps = [
             {"cmd": "start_bg"},
@@ -628,10 +632,12 @@ class RelayV11Tests(unittest.IsolatedAsyncioTestCase):
         os.environ["GDRIVE_CLIENT_ID"] = "mock-client-id.apps.googleusercontent.com"
         os.environ["GDRIVE_CLIENT_SECRET"] = "GOCSPX-mock-secret"
         os.environ["GDRIVE_REFRESH_TOKEN"] = "1//0mock-refresh-token"
+        os.environ["GDRIVE_QUEUE_FOLDER_ID"] = "mock-queue-folder-id"
+        os.environ["GDRIVE_RESULTS_FOLDER_ID"] = "mock-results-folder-id"
 
         self.mock_api.files["file_002"] = {
             "name": "task-pay99.json",
-            "parent": relay.DEFAULT_GDRIVE_QUEUE_FOLDER_ID,
+            "parent": "mock-queue-folder-id",
             "createdTime": "2026-12-17T20:05:00Z",
             "trashed": False,
             "content": {

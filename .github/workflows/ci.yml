@@ -16,6 +16,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -32,7 +34,7 @@ jobs:
 
           errors = []
           render_txt = pathlib.Path("render.yaml").read_text(encoding="utf-8")
-          for m in re.finditer(r"^\s*value:\s*([A-Za-z0-9_-]{20,})\s*$", render_txt, flags=re.MULTILINE):
+          for m in re.finditer(r"""^\s*value:\s*["']?([A-Za-z0-9_-]{20,})["']?\s*$""", render_txt, flags=re.MULTILINE):
               val = m.group(1)
               if not val.startswith("REPLACE_WITH_"):
                   errors.append(f"render.yaml contains hardcoded ID/value: {val[:8]}...")

@@ -361,6 +361,8 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         os.environ["GDRIVE_CLIENT_ID"] = "cid"
         os.environ["GDRIVE_CLIENT_SECRET"] = "csec"
         os.environ["GDRIVE_REFRESH_TOKEN"] = "rtok"
+        os.environ["GDRIVE_QUEUE_FOLDER_ID"] = "mock-q-id"
+        os.environ["GDRIVE_RESULTS_FOLDER_ID"] = "mock-r-id"
 
         class FakeDriveClient:
             def __init__(self) -> None:
@@ -371,7 +373,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
                 return "tok"
 
             def list_unclaimed_tasks(self, *_args: str) -> list[dict[str, Any]]:
-                return [{"id": "ext-1", "name": "task-shared.json", "shared": True}]
+                return [{"id": "ext-1", "name": "task-shared.json", "shared": True, "ownedByMe": False}]
 
             def claim_file(self, _tok: str, fid: str, _name: str) -> dict[str, Any]:
                 self.claimed.append(fid)
@@ -514,6 +516,219 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(g_res["summary"], "recovered")
 
         writer.close()
+
+    async def test_r1_adversarial_regressions(self) -> None:
+        # H-6: Duplicate headers hit MAX_HTTP_HEADERS
+        dup_headers = b"GET /healthz HTTP/1.1\r\n" + b"X-Dup: 1\r\n" * (relay.MAX_HTTP_HEADERS + 2) + b"\r\n"
+        self.assertTrue((await _raw_http_send("127.0.0.1", self.port, dup_headers)).startswith(b"HTTP/1.1 431"))
+
+        # L-1: Empty Transfer-Encoding and underscore Content-Length rejected
+        empty_te = (
+            f"POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TEST_SECRET}\r\n"
+            "Transfer-Encoding:\r\n\r\n"
+        ).encode("ascii")
+        self.assertTrue((await _raw_http_send("127.0.0.1", self.port, empty_te)).startswith(b"HTTP/1.1 400"))
+        bad_cl = (
+            f"POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TEST_SECRET}\r\n"
+            "Content-Length: 1_3\r\n\r\n{}"
+        ).encode("ascii")
+        self.assertTrue((await _raw_http_send("127.0.0.1", self.port, bad_cl)).startswith(b"HTTP/1.1 400"))
+
+        # M-1: Non-hex digest rejected; wave 0 cannot run after wave 1
+        bad_lease = _make_test_campaign_lease("nonhex-c", [{"cmd": "ping"}], plan_digest_sha256="z" * 64, now_ms=self.fake_now_ms)
+        c_nh, _ = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}/campaign/register-lease", {"campaign_lease": bad_lease})
+        self.assertEqual(c_nh, 400)
+        ledger = relay.CampaignLeaseLedger()
+        l0 = _make_test_campaign_lease("w-order", [{"cmd": "ping"}], wave_index=0, now_ms=self.fake_now_ms)
+        l1 = _make_test_campaign_lease("w-order", [{"cmd": "ping"}], wave_index=1, now_ms=self.fake_now_ms)
+        ledger.register_or_verify_wave(l0, device_id="mobile", now_ms=self.fake_now_ms, source="endpoint")
+        ledger.register_or_verify_wave(l1, device_id="mobile", now_ms=self.fake_now_ms, source="batch")
+        with self.assertRaises(relay.CampaignBudgetConflictError):
+            ledger.register_or_verify_wave(l0, device_id="mobile", now_ms=self.fake_now_ms, source="batch", allow_pre_registered_once=True)
+
+        # M-2: Overflow/bool swipe coords and desktop ops rejected on mobile Phase 0
+        for bad_step in (
+            {"cmd": "swipe", "x1": -1e308, "y1": 0, "x2": 1e308, "y2": 0, "duration_ms": 300},
+            {"cmd": "swipe", "x1": False, "y1": 0, "x2": True, "y2": 120, "duration_ms": 300},
+            {"cmd": "desktop.window_list"},
+        ):
+            c_m2, _ = await asyncio.to_thread(
+                _http_call, "POST", f"{self.base_url}/batch", {"phase": "INVESTIGATE", "steps": [bad_step]}
+            )
+            self.assertEqual(c_m2, 403)
+
+        # M-5: Unsupported plaintext waves container rejected
+        with self.assertRaises(ValueError):
+            relay._verify_plaintext_lease_digests({"waves": []}, l0)
+
+        # M-8: /goal rejects INVESTIGATE with campaign_lease and returns error_code
+        c_m8, b_m8 = await asyncio.to_thread(
+            _http_call,
+            "POST",
+            f"{self.base_url}/goal",
+            {"goal": "inspect", "phase": "INVESTIGATE", "campaign_lease": l0},
+        )
+        self.assertEqual(c_m8, 403)
+        self.assertEqual(b_m8["error_code"], "PHASE0_MUTATION_FORBIDDEN")
+
+        # H-4: Offline phone 503 must NOT consume wave-0 lease
+        tap_step = [{"cmd": "tap", "x": 5, "y": 6}]
+        offline_lease = _make_test_campaign_lease("offline-retry", tap_step, now_ms=self.fake_now_ms)
+        c_off, _ = await asyncio.to_thread(
+            _http_call, "POST", f"{self.base_url}/batch", {"steps": tap_step, "campaign_lease": offline_lease}
+        )
+        self.assertEqual(c_off, 503)
+        self.assertFalse(self.state.campaign_ledger.has_active_lease("offline-retry"))
+
+        # Connect phone for remaining live assertions
+        cmds: list[dict[str, Any]] = []
+        r1, w1 = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=b"r1-live-ws-key-1")
+        self._spawn_phone_echo(r1, w1, cmds)
+        await _wait_until(self.state.is_mobile_online)
+
+        # H-4 retry succeeds once phone connects
+        c_on, _ = await asyncio.to_thread(
+            _http_call, "POST", f"{self.base_url}/batch", {"steps": tap_step, "campaign_lease": offline_lease}
+        )
+        self.assertEqual(c_on, 200)
+
+        # B-1 & M-4: Mixed plaintext+envelope rejected, pure envelope forwarded without outer keys, env contains_mutations checked
+        env_only = {"v": 2, "alg": "ECDSA-P256+AES-256-GCM", "ciphertext_b64": "AAAA", "sig_b64": "BBBB"}
+        os.environ["CHAOS_REQUIRE_E2EE_V2"] = "1"
+        c_mix, _ = await asyncio.to_thread(
+            _http_call, "POST", f"{self.base_url}/rpc", {"cmd": "tap", "x": 1, "y": 2, "chaos_envelope_v2": env_only}
+        )
+        self.assertEqual(c_mix, 403)
+        cmds.clear()
+        c_pure, _ = await asyncio.to_thread(
+            _http_call, "POST", f"{self.base_url}/rpc", {"chaos_envelope_v2": env_only, "extra_tag": "ignored"}
+        )
+        self.assertEqual(c_pure, 200)
+        self.assertEqual(cmds[-1], env_only)
+        c_env_mut, _ = await asyncio.to_thread(
+            _http_call,
+            "POST",
+            f"{self.base_url}/rpc",
+            {"phase": "INVESTIGATE", "chaos_envelope_v2": {**env_only, "contains_mutations": True}},
+        )
+        self.assertEqual(c_env_mut, 403)
+        c_env_sh, _ = await asyncio.to_thread(
+            _http_call,
+            "POST",
+            f"{self.base_url}/rpc",
+            {"phase": "INVESTIGATE", "chaos_envelope_v2": env_only, "shell": "id"},
+        )
+        self.assertEqual(c_env_sh, 403)
+        del os.environ["CHAOS_REQUIRE_E2EE_V2"]
+
+        # H-1: Invalid first-call steps_sha256 does not pollute ledger; drift rejected
+        bad_s1 = _make_test_campaign_lease("pollute-c", [{"cmd": "tap", "x": 99, "y": 99}], now_ms=self.fake_now_ms)
+        c_pol, _ = await asyncio.to_thread(
+            _http_call, "POST", f"{self.base_url}/rpc", {"cmd": "tap", "x": 1, "y": 2, "campaign_lease": bad_s1}
+        )
+        self.assertEqual(c_pol, 403)
+        self.assertFalse(self.state.campaign_ledger.has_active_lease("pollute-c"))
+        good_s1 = _make_test_campaign_lease("drift-c", [{"cmd": "tap", "x": 1, "y": 2}], now_ms=self.fake_now_ms)
+        c_g1, _ = await asyncio.to_thread(
+            _http_call, "POST", f"{self.base_url}/rpc", {"cmd": "tap", "x": 1, "y": 2, "campaign_lease": good_s1}
+        )
+        self.assertEqual(c_g1, 200)
+        alt_step = {"cmd": "tap", "x": 3, "y": 4}
+        drift_s2 = {**good_s1, "steps_sha256": relay._canonical_steps_sha256_fallback([alt_step])}
+        c_g2, _ = await asyncio.to_thread(
+            _http_call, "POST", f"{self.base_url}/rpc", {**alt_step, "campaign_lease": drift_s2}
+        )
+        self.assertEqual(c_g2, 409)
+
+        # H-2: target_nickname spoofing cannot bypass session_id campaign lock
+        sess_a = _make_test_campaign_lease("sess-a", [{"cmd": "tap", "x": 1, "y": 2}], now_ms=self.fake_now_ms)
+        sess_b = _make_test_campaign_lease("sess-b", [{"cmd": "tap", "x": 1, "y": 2}], now_ms=self.fake_now_ms)
+        c_sa, _ = await asyncio.to_thread(
+            _http_call, "POST", f"{self.base_url}/rpc", {"cmd": "tap", "x": 1, "y": 2, "session_id": "s1", "campaign_lease": sess_a}
+        )
+        self.assertEqual(c_sa, 200)
+        c_sb, _ = await asyncio.to_thread(
+            _http_call,
+            "POST",
+            f"{self.base_url}/rpc",
+            {"cmd": "tap", "x": 1, "y": 2, "target_nickname": "spoof", "session_id": "s1", "campaign_lease": sess_b},
+        )
+        self.assertEqual(c_sb, 409)
+
+        # H-3 & M-3: tree failure skips item cleanly; forbidden key in item_groups rejected before item 0
+        cmds.clear()
+        orig_send = relay.send_phone_action
+
+        async def _fail_tree(st: relay.RelayState, pl: dict[str, Any], **kw: Any) -> dict[str, Any]:
+            if pl.get("cmd") == "tree":
+                return {"ok": False, "error": "timeout"}
+            return await orig_send(st, pl, **kw)
+
+        with mock.patch.object(relay, "send_phone_action", side_effect=_fail_tree):
+            tree_res = await relay._execute_campaign_item_groups_async(
+                self.state,
+                [{"item_id": "g1", "preconditions": {"expect_empty_composer": True, "forbid_unread_drift": True}, "steps": [{"cmd": "tap", "x": 1, "y": 2}]}],
+                stop_bg_on_complete=False,
+            )
+        self.assertEqual(tree_res["unexpected_findings"][0]["reason"], "PRECONDITION_TREE_FAILED")
+        self.assertEqual(cmds, [])
+        with self.assertRaises(relay.Phase0MutationForbiddenError):
+            await relay._execute_campaign_item_groups_async(
+                self.state,
+                [{"item_id": "bad", "steps": [{"cmd": "ping", "shell": "id"}]}],
+                stop_bg_on_complete=False,
+            )
+
+        # M-9: REPLACE_WITH_* folder skips Drive polling; missing shared/ownedByMe rejected
+        os.environ["GDRIVE_CLIENT_ID"] = "cid"
+        os.environ["GDRIVE_CLIENT_SECRET"] = "csec"
+        os.environ["GDRIVE_REFRESH_TOKEN"] = "rtok"
+        os.environ["GDRIVE_QUEUE_FOLDER_ID"] = "REPLACE_WITH_GDRIVE_QUEUE_FOLDER_ID"
+        os.environ["GDRIVE_RESULTS_FOLDER_ID"] = "mock-r-id"
+
+        class PartialDrive:
+            def __init__(self) -> None:
+                self.listed = 0
+                self.uploaded = 0
+
+            def get_access_token(self, *_a: str) -> str:
+                return "tok"
+
+            def list_unclaimed_tasks(self, *_a: str) -> list[dict[str, Any]]:
+                self.listed += 1
+                return [{"id": "partial-1", "name": "task-p.json"}]
+
+            def upload_result(self, *_a: Any) -> dict[str, Any]:
+                self.uploaded += 1
+                return {"id": "u"}
+
+        pd = PartialDrive()
+        self.assertEqual(await relay.process_drive_queue_once(self.state, drive_client=pd), 0)  # type: ignore[arg-type]
+        self.assertEqual(pd.listed, 0)
+        os.environ["GDRIVE_QUEUE_FOLDER_ID"] = "mock-q-id"
+        self.assertEqual(await relay.process_drive_queue_once(self.state, drive_client=pd), 1)  # type: ignore[arg-type]
+        self.assertEqual(pd.uploaded, 1)
+
+        # M-7: Stale replaced writer's device_hello must NOT overwrite active mobile nickname
+        r2, w2 = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, nickname="fresh_mob", key_bytes=b"r1-live-ws-key-2")
+        self._spawn_phone_echo(r2, w2, cmds)
+        await _wait_until(lambda: self.state.phone_writer is not None and self.state.devices["mobile"]["nickname"] == "fresh_mob")
+        w1.write(_ws_client_frame(0x1, json.dumps({"type": "device_hello", "slot": "mobile", "nickname": "stale_mob"}).encode("utf-8")))
+        w1.close()
+        w2.close()
+        self.assertEqual(self.state.devices["mobile"]["nickname"], "fresh_mob")
+
+        # L-3: Non-dict rpc_result normalized cleanly
+        r3, w3 = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=b"r1-live-ws-key-3")
+        await _wait_until(lambda: self.state.phone_writer is not None)
+        rpc_task = asyncio.create_task(relay.send_phone_action(self.state, {"cmd": "ping"}, timeout_s=5.0))
+        _, _, rpc_frame = await asyncio.wait_for(relay._ws_read_frame(r3), timeout=2.0)
+        rid = json.loads(rpc_frame.decode("utf-8"))["id"]
+        w3.write(_ws_client_frame(0x1, json.dumps({"type": "rpc_result", "id": rid, "result": "oops"}).encode("utf-8")))
+        await w3.drain()
+        norm_res = await rpc_task
+        self.assertEqual(norm_res, {"ok": False, "error": "invalid result"})
+        w3.close()
 
 
 if __name__ == "__main__":
