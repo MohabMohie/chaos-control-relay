@@ -317,9 +317,14 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dup_res["error_code"], "APPROVAL_BUDGET_EXCEEDED")
 
         ledger = relay.CampaignLeaseLedger(max_entries=16)
-        for i in range(17):
-            l_i = _make_test_campaign_lease(f"c-{i}", [{"cmd": "ping"}], now_ms=self.fake_now_ms)
+        for i in range(16):
+            ttl = 1000 if i == 0 else 300_000
+            l_i = _make_test_campaign_lease(f"c-{i}", [{"cmd": "ping"}], ttl_ms=ttl, now_ms=self.fake_now_ms)
             ledger.register_or_verify_wave(l_i, session_id=f"s-{i}", now_ms=self.fake_now_ms)
+        l_16 = _make_test_campaign_lease("c-16", [{"cmd": "ping"}], now_ms=self.fake_now_ms)
+        with self.assertRaises(relay.CampaignLedgerFullError):
+            ledger.register_or_verify_wave(l_16, session_id="s-16", now_ms=self.fake_now_ms)
+        ledger.register_or_verify_wave(l_16, session_id="s-16", now_ms=self.fake_now_ms + 1001)
         self.assertNotIn("mobile:s-0", ledger._active_session_campaign)
 
     async def test_require_e2ee_v2_enforced_on_rpc_batch_and_goal(self) -> None:
