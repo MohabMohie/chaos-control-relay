@@ -1904,7 +1904,7 @@ def _campaign_error_response(
 ) -> tuple[int, str, dict[str, Any]]:
     msg = str(exc)
     if isinstance(exc, CampaignLedgerFullError):
-        return 503, "Unavailable", {"ok": False, "error_code": "CAMPAIGN_LEDGER_FULL", "error": msg}
+        return 503, "Service Unavailable", {"ok": False, "error_code": "CAMPAIGN_LEDGER_FULL", "error": msg}
     if isinstance(exc, CampaignBudgetConflictError):
         return 409, "Conflict", {"ok": False, "error_code": "APPROVAL_BUDGET_EXCEEDED", "error": msg}
     err_code = getattr(exc, "code", _lease_err_code(msg)) if prefer_exc_code else _lease_err_code(msg)
@@ -3660,214 +3660,213 @@ async def _execute_drive_task_payload(
             "completed_at": datetime.now(timezone.utc).isoformat(),
         }
 
-    async with _active_run(state):
-        if _require_e2ee_v2_enabled():
+    if _require_e2ee_v2_enabled():
+        return _drive_error_result(
+            task_id,
+            "CHAOS_REQUIRE_E2EE_V2 is enabled: unencrypted task payloads are rejected.",
+            include_output_none=True,
+        )
+    if not state.is_mobile_online():
+        return _drive_error_result(task_id, PHONE_DISCONNECTED_MSG, include_approvals=True)
+
+    try:
+        task_phase = _opt_strict_phase(task_doc)
+    except ValueError as exc:
+        return _drive_error_result(task_id, str(exc), include_approvals=True)
+    if task_phase == "INVESTIGATE":
+        try:
+            _validate_phase0_relay_payload(task_doc)
+        except Phase0MutationForbiddenError as exc:
+            return _drive_error_result(task_id, str(exc), error_code="PHASE0_MUTATION_FORBIDDEN", include_approvals=True)
+
+    try:
+        _opt_strict_bool(task_doc, "contains_mutations", False)
+        stop_bg_opt = _opt_strict_bool(task_doc, "stop_bg_on_complete", True)
+        cont_err_opt = _opt_strict_bool(task_doc, "continue_on_error", False)
+    except ValueError as exc:
+        return _drive_error_result(task_id, str(exc), include_approvals=True)
+
+    lease_doc = task_doc.get("campaign_lease")
+    if isinstance(task_doc.get("item_groups"), list):
+        if not isinstance(lease_doc, dict):
             return _drive_error_result(
                 task_id,
-                "CHAOS_REQUIRE_E2EE_V2 is enabled: unencrypted task payloads are rejected.",
-                include_output_none=True,
-            )
-        if not state.is_mobile_online():
-            return _drive_error_result(task_id, PHONE_DISCONNECTED_MSG, include_approvals=True)
-
-        try:
-            task_phase = _opt_strict_phase(task_doc)
-        except ValueError as exc:
-            return _drive_error_result(task_id, str(exc), include_approvals=True)
-        if task_phase == "INVESTIGATE":
-            try:
-                _validate_phase0_relay_payload(task_doc)
-            except Phase0MutationForbiddenError as exc:
-                return _drive_error_result(task_id, str(exc), error_code="PHASE0_MUTATION_FORBIDDEN", include_approvals=True)
-
-        try:
-            _opt_strict_bool(task_doc, "contains_mutations", False)
-            stop_bg_opt = _opt_strict_bool(task_doc, "stop_bg_on_complete", True)
-            cont_err_opt = _opt_strict_bool(task_doc, "continue_on_error", False)
-        except ValueError as exc:
-            return _drive_error_result(task_id, str(exc), include_approvals=True)
-
-        lease_doc = task_doc.get("campaign_lease")
-        if isinstance(task_doc.get("item_groups"), list):
-            if not isinstance(lease_doc, dict):
-                return _drive_error_result(
-                    task_id,
-                    "UNLEASED_MUTATION_FORBIDDEN: Drive item_groups task requires CampaignApprovalLease",
-                    error_code="UNLEASED_MUTATION_FORBIDDEN",
-                    include_approvals=True,
-                )
-            try:
-                _verify_plaintext_lease_digests(task_doc, lease_doc)
-                _prevalidate_item_groups(task_doc["item_groups"])
-                approvals_before = _require_strict_int(lease_doc.get("approvals_consumed", 1), "approvals_consumed")
-                state.campaign_ledger.register_or_verify_wave(
-                    lease_doc,
-                    device_id="mobile",
-                    session_id=str(task_doc.get("session_id") or ""),
-                    now_ms=state.now_ms(),
-                    source="drive",
-                    allow_pre_registered_once=True,
-                )
-            except Phase0MutationForbiddenError as exc:
-                return _drive_error_result(task_id, str(exc), error_code="PHASE0_MUTATION_FORBIDDEN", include_approvals=True)
-            except Exception as exc:
-                return _drive_error_result(
-                    task_id,
-                    str(exc),
-                    error_code=getattr(exc, "code", _lease_err_code(str(exc))),
-                    include_approvals=True,
-                )
-            async with state.task_lock:
-                camp_res = await _execute_campaign_item_groups_async(
-                    state,
-                    task_doc["item_groups"],
-                    campaign_id=str(lease_doc.get("campaign_id") or task_id),
-                    approvals_before=approvals_before,
-                    stop_bg_on_complete=stop_bg_opt,
-                )
-            return {
-                "task_id": task_id,
-                **camp_res,
-                "completed_at": datetime.now(timezone.utc).isoformat(),
-            }
-
-        steps = task_doc.get("steps") if isinstance(task_doc.get("steps"), list) else []
-        for s_idx, s in enumerate(steps):
-            if isinstance(s, dict):
-                try:
-                    _reject_forbidden_step_keys(s, f"Drive steps[{s_idx}]")
-                except Phase0MutationForbiddenError as exc:
-                    return _drive_error_result(task_id, str(exc), error_code="PHASE0_MUTATION_FORBIDDEN", include_approvals=True)
-                try:
-                    _opt_strict_bool(s, "continue_on_error", False)
-                except ValueError as exc:
-                    return _drive_error_result(
-                        task_id,
-                        f"Invalid steps[{s_idx}].continue_on_error: {exc}",
-                        include_approvals=True,
-                    )
-        if (
-            not isinstance(lease_doc, dict)
-            and any(_is_mutating_rpc_payload(s, slot="mobile") for s in steps if isinstance(s, dict))
-        ):
-            return _drive_error_result(
-                task_id,
-                "UNLEASED_MUTATION_FORBIDDEN: mutating Drive task requires CampaignApprovalLease",
+                "UNLEASED_MUTATION_FORBIDDEN: Drive item_groups task requires CampaignApprovalLease",
                 error_code="UNLEASED_MUTATION_FORBIDDEN",
                 include_approvals=True,
             )
-        goal = str(task_doc.get("goal") or "").strip()
         try:
-            max_steps = _require_strict_int(task_doc.get("max_steps", 15), "max_steps")
-        except ValueError as exc:
-            return _drive_error_result(task_id, f"Invalid max_steps: {exc}", include_output_none=True)
-        gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
-        if goal and not steps and not gemini_key:
-            return {
-                "task_id": task_id,
-                "status": "error",
-                "summary": "Task specifies 'goal', but GEMINI_API_KEY is not configured on relay.",
-                "steps_executed": 0,
-                "output": {},
-                "completed_at": datetime.now(timezone.utc).isoformat(),
-            }
-        goal_preauth = False
-        if isinstance(lease_doc, dict):
-            try:
-                _verify_plaintext_lease_digests(task_doc, lease_doc)
-                if goal and not steps:
-                    _verify_goal_lease_binding(goal, lease_doc)
-                    goal_preauth = task_phase != "INVESTIGATE"
-                elif goal and task_phase != "INVESTIGATE":
-                    goal_preauth = False
-                state.campaign_ledger.register_or_verify_wave(
-                    lease_doc,
-                    device_id="mobile",
-                    session_id=str(task_doc.get("session_id") or ""),
-                    now_ms=state.now_ms(),
-                    source="drive",
-                    allow_pre_registered_once=True,
-                )
-            except Exception as exc:
-                return _drive_error_result(
-                    task_id,
-                    str(exc),
-                    error_code=getattr(exc, "code", _lease_err_code(str(exc))),
-                    include_approvals=True,
-                )
-        stop_bg = stop_bg_opt
-
-        total_steps = 0
-        status = "completed"
-        summary = "No steps or goal executed."
-        output_obj: Any = {}
-        halted_for_confirmation = False
-        goal_error_code: str | None = None
-
+            _verify_plaintext_lease_digests(task_doc, lease_doc)
+            _prevalidate_item_groups(task_doc["item_groups"])
+            approvals_before = _require_strict_int(lease_doc.get("approvals_consumed", 1), "approvals_consumed")
+            state.campaign_ledger.register_or_verify_wave(
+                lease_doc,
+                device_id="mobile",
+                session_id=str(task_doc.get("session_id") or ""),
+                now_ms=state.now_ms(),
+                source="drive",
+                allow_pre_registered_once=True,
+            )
+        except Phase0MutationForbiddenError as exc:
+            return _drive_error_result(task_id, str(exc), error_code="PHASE0_MUTATION_FORBIDDEN", include_approvals=True)
+        except Exception as exc:
+            return _drive_error_result(
+                task_id,
+                str(exc),
+                error_code=getattr(exc, "code", _lease_err_code(str(exc))),
+                include_approvals=True,
+            )
         async with state.task_lock:
-            try:
-                if steps:
-                    batch_res = await run_batch_steps(
-                        state,
-                        steps,
-                        stop_bg_on_complete=False,
-                        continue_on_error=cont_err_opt,
-                    )
-                    total_steps += int(batch_res.get("steps_executed", 0))
-                    output_obj["batch"] = batch_res
-                    if not batch_res.get("ok", False):
-                        status = "error"
-                        summary = str(batch_res.get("error") or "Batch steps failed.")
-                    else:
-                        summary = f"Executed {total_steps} batch step(s)."
-
-                if status != "error" and goal:
-                    if gemini_key:
-                        goal_res = await run_goal_loop(
-                            state,
-                            goal=goal,
-                            gemini_api_key=gemini_key,
-                            max_steps=max_steps,
-                            stop_bg_on_complete=False,
-                            batch_preauthorized=goal_preauth,
-                            phase=task_phase,
-                        )
-                        total_steps += int(goal_res.get("steps_executed", 0))
-                        output_obj["goal"] = goal_res
-                        status = str(goal_res.get("status") or "completed")
-                        summary = str(goal_res.get("summary") or summary)
-                        goal_error_code = str(goal_res.get("error_code") or "").strip() or None
-                        if status == "confirmation_required":
-                            halted_for_confirmation = True
-                    elif not steps:
-                        status = "error"
-                        summary = "Task specifies 'goal', but GEMINI_API_KEY is not configured on relay."
-                    else:
-                        output_obj["goal_skipped"] = "GEMINI_API_KEY is not set"
-            except Exception as exc:
-                status = "error"
-                summary = f"Task execution error: {exc}"
-            finally:
-                if stop_bg and not halted_for_confirmation and state.phone_writer is not None:
-                    await send_phone_action(state, {"cmd": "stop_bg"}, timeout_s=10.0)
-
-        final_output: Any = output_obj
-        if set(output_obj.keys()) == {"goal"} and isinstance(output_obj["goal"], dict):
-            final_output = output_obj["goal"].get("output", output_obj["goal"])
-        elif set(output_obj.keys()) == {"batch"} and isinstance(output_obj["batch"], dict):
-            final_output = output_obj["batch"].get("results", output_obj["batch"])
-
-        out_doc: dict[str, Any] = {
+            camp_res = await _execute_campaign_item_groups_async(
+                state,
+                task_doc["item_groups"],
+                campaign_id=str(lease_doc.get("campaign_id") or task_id),
+                approvals_before=approvals_before,
+                stop_bg_on_complete=stop_bg_opt,
+            )
+        return {
             "task_id": task_id,
-            "status": status,
-            "summary": summary,
-            "steps_executed": total_steps,
-            "output": final_output,
+            **camp_res,
             "completed_at": datetime.now(timezone.utc).isoformat(),
         }
-        if goal_error_code:
-            out_doc["error_code"] = goal_error_code
-        return out_doc
+
+    steps = task_doc.get("steps") if isinstance(task_doc.get("steps"), list) else []
+    for s_idx, s in enumerate(steps):
+        if isinstance(s, dict):
+            try:
+                _reject_forbidden_step_keys(s, f"Drive steps[{s_idx}]")
+            except Phase0MutationForbiddenError as exc:
+                return _drive_error_result(task_id, str(exc), error_code="PHASE0_MUTATION_FORBIDDEN", include_approvals=True)
+            try:
+                _opt_strict_bool(s, "continue_on_error", False)
+            except ValueError as exc:
+                return _drive_error_result(
+                    task_id,
+                    f"Invalid steps[{s_idx}].continue_on_error: {exc}",
+                    include_approvals=True,
+                )
+    if (
+        not isinstance(lease_doc, dict)
+        and any(_is_mutating_rpc_payload(s, slot="mobile") for s in steps if isinstance(s, dict))
+    ):
+        return _drive_error_result(
+            task_id,
+            "UNLEASED_MUTATION_FORBIDDEN: mutating Drive task requires CampaignApprovalLease",
+            error_code="UNLEASED_MUTATION_FORBIDDEN",
+            include_approvals=True,
+        )
+    goal = str(task_doc.get("goal") or "").strip()
+    try:
+        max_steps = _require_strict_int(task_doc.get("max_steps", 15), "max_steps")
+    except ValueError as exc:
+        return _drive_error_result(task_id, f"Invalid max_steps: {exc}", include_output_none=True)
+    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if goal and not steps and not gemini_key:
+        return {
+            "task_id": task_id,
+            "status": "error",
+            "summary": "Task specifies 'goal', but GEMINI_API_KEY is not configured on relay.",
+            "steps_executed": 0,
+            "output": {},
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+        }
+    goal_preauth = False
+    if isinstance(lease_doc, dict):
+        try:
+            _verify_plaintext_lease_digests(task_doc, lease_doc)
+            if goal and not steps:
+                _verify_goal_lease_binding(goal, lease_doc)
+                goal_preauth = task_phase != "INVESTIGATE"
+            elif goal and task_phase != "INVESTIGATE":
+                goal_preauth = False
+            state.campaign_ledger.register_or_verify_wave(
+                lease_doc,
+                device_id="mobile",
+                session_id=str(task_doc.get("session_id") or ""),
+                now_ms=state.now_ms(),
+                source="drive",
+                allow_pre_registered_once=True,
+            )
+        except Exception as exc:
+            return _drive_error_result(
+                task_id,
+                str(exc),
+                error_code=getattr(exc, "code", _lease_err_code(str(exc))),
+                include_approvals=True,
+            )
+    stop_bg = stop_bg_opt
+
+    total_steps = 0
+    status = "completed"
+    summary = "No steps or goal executed."
+    output_obj: Any = {}
+    halted_for_confirmation = False
+    goal_error_code: str | None = None
+
+    async with state.task_lock:
+        try:
+            if steps:
+                batch_res = await run_batch_steps(
+                    state,
+                    steps,
+                    stop_bg_on_complete=False,
+                    continue_on_error=cont_err_opt,
+                )
+                total_steps += int(batch_res.get("steps_executed", 0))
+                output_obj["batch"] = batch_res
+                if not batch_res.get("ok", False):
+                    status = "error"
+                    summary = str(batch_res.get("error") or "Batch steps failed.")
+                else:
+                    summary = f"Executed {total_steps} batch step(s)."
+
+            if status != "error" and goal:
+                if gemini_key:
+                    goal_res = await run_goal_loop(
+                        state,
+                        goal=goal,
+                        gemini_api_key=gemini_key,
+                        max_steps=max_steps,
+                        stop_bg_on_complete=False,
+                        batch_preauthorized=goal_preauth,
+                        phase=task_phase,
+                    )
+                    total_steps += int(goal_res.get("steps_executed", 0))
+                    output_obj["goal"] = goal_res
+                    status = str(goal_res.get("status") or "completed")
+                    summary = str(goal_res.get("summary") or summary)
+                    goal_error_code = str(goal_res.get("error_code") or "").strip() or None
+                    if status == "confirmation_required":
+                        halted_for_confirmation = True
+                elif not steps:
+                    status = "error"
+                    summary = "Task specifies 'goal', but GEMINI_API_KEY is not configured on relay."
+                else:
+                    output_obj["goal_skipped"] = "GEMINI_API_KEY is not set"
+        except Exception as exc:
+            status = "error"
+            summary = f"Task execution error: {exc}"
+        finally:
+            if stop_bg and not halted_for_confirmation and state.phone_writer is not None:
+                await send_phone_action(state, {"cmd": "stop_bg"}, timeout_s=10.0)
+
+    final_output: Any = output_obj
+    if set(output_obj.keys()) == {"goal"} and isinstance(output_obj["goal"], dict):
+        final_output = output_obj["goal"].get("output", output_obj["goal"])
+    elif set(output_obj.keys()) == {"batch"} and isinstance(output_obj["batch"], dict):
+        final_output = output_obj["batch"].get("results", output_obj["batch"])
+
+    out_doc: dict[str, Any] = {
+        "task_id": task_id,
+        "status": status,
+        "summary": summary,
+        "steps_executed": total_steps,
+        "output": final_output,
+        "completed_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if goal_error_code:
+        out_doc["error_code"] = goal_error_code
+    return out_doc
 
 
 def _drive_credentials() -> tuple[str, str, str] | None:
@@ -3927,6 +3926,9 @@ async def _sync_devices_registry_to_drive(state: RelayState) -> None:
 
 def _schedule_drive_registry_sync(state: RelayState) -> None:
     if _drive_credentials() is None:
+        return
+    folder_id = os.environ.get("GDRIVE_RESULTS_FOLDER_ID", "").strip() or DEFAULT_GDRIVE_RESULTS_FOLDER_ID
+    if not folder_id or folder_id.startswith("REPLACE_WITH_"):
         return
     state._drive_sync_dirty = True
     if state._drive_sync_task is not None and not state._drive_sync_task.done():

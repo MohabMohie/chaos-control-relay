@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -46,84 +47,134 @@ REQUIRED_ROUTES: tuple[str, ...] = (
 )
 
 _ALLOWED_LOCAL_IMPORTS: frozenset[str] = frozenset({"core", "security"})
-_PRIVATE_KEY_MARKERS: tuple[str, ...] = (
-    "-----BEGIN " + "PRIVATE KEY-----",
-    "-----BEGIN EC " + "PRIVATE KEY-----",
+_PRIVATE_KEY_RE: re.Pattern[str] = re.compile(
+    "-----" + "BEGIN " + r"(?:[A-Z0-9 ]+ )?" + "PRIVATE " + "KEY" + r"(?: BLOCK)?-----"
 )
 
 
-def _extract_top_str_const(stmt: ast.stmt, name: str) -> str | None:
-    value: ast.expr | None = None
-    if isinstance(stmt, ast.Assign):
-        if any(isinstance(t, ast.Name) and t.id == name for t in stmt.targets):
-            value = stmt.value
-    elif isinstance(stmt, ast.AnnAssign):
-        if isinstance(stmt.target, ast.Name) and stmt.target.id == name:
-            value = stmt.value
-    if isinstance(value, ast.Constant) and isinstance(value.value, str):
-        return value.value
+def _resolve_str_expr(expr: ast.expr | None, str_consts: dict[str, str]) -> str | None:
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value
+    if isinstance(expr, ast.Name):
+        return str_consts.get(expr.id)
     return None
+
+
+def _update_top_str_consts(stmt: ast.stmt, str_consts: dict[str, str]) -> None:
+    targets: list[ast.expr]
+    value: ast.expr | None
+    if isinstance(stmt, ast.Assign):
+        targets = stmt.targets
+        value = stmt.value
+    elif isinstance(stmt, ast.AnnAssign):
+        targets = [stmt.target]
+        value = stmt.value
+    else:
+        return
+
+    resolved = _resolve_str_expr(value, str_consts)
+    for target in targets:
+        if isinstance(target, ast.Name):
+            if resolved is not None:
+                str_consts[target.id] = resolved
+            else:
+                str_consts.pop(target.id, None)
+
+
+def _extract_routes_from_func(func_node: ast.FunctionDef | ast.AsyncFunctionDef, str_consts: dict[str, str]) -> set[str]:
+    routes: set[str] = set()
+    for node in ast.walk(func_node):
+        if not (isinstance(node, ast.Compare) and len(node.ops) == 1 and len(node.comparators) == 1):
+            continue
+        if not (isinstance(node.left, ast.Name) and node.left.id == "path"):
+            continue
+        op = node.ops[0]
+        comp = node.comparators[0]
+        if isinstance(op, ast.Eq):
+            val = _resolve_str_expr(comp, str_consts)
+            if val is not None and val.startswith("/"):
+                routes.add(val)
+        elif isinstance(op, ast.In) and isinstance(comp, (ast.Tuple, ast.List, ast.Set)):
+            for elt in comp.elts:
+                val = _resolve_str_expr(elt, str_consts)
+                if val is not None and val.startswith("/"):
+                    routes.add(val)
+    return routes
 
 
 def analyze_relay(path: Path) -> dict[str, Any]:
     source = path.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(path))
 
-    version: str | None = None
-    blind_e2ee_profile: str | None = None
+    str_consts: dict[str, str] = {}
     functions: list[str] = []
     classes: list[str] = []
-    routes: set[str] = set()
-    required_route_set = frozenset(REQUIRED_ROUTES)
+    handle_client_nodes: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
 
     for stmt in tree.body:
-        if version is None:
-            found = _extract_top_str_const(stmt, "VERSION")
-            if found is not None:
-                version = found
-        if blind_e2ee_profile is None:
-            found = _extract_top_str_const(stmt, "BLIND_E2EE_PROFILE")
-            if found is not None:
-                blind_e2ee_profile = found
-
+        _update_top_str_consts(stmt, str_consts)
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             functions.append(stmt.name)
             if stmt.name == "handle_client":
-                for node in ast.walk(stmt):
-                    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                        if node.value in required_route_set:
-                            routes.add(node.value)
+                handle_client_nodes.append(stmt)
         elif isinstance(stmt, ast.ClassDef):
             classes.append(stmt.name)
 
-    has_input_call = False
+    version = str_consts.get("VERSION")
+    blind_e2ee_profile = str_consts.get("BLIND_E2EE_PROFILE")
+    routes: set[str] = set()
+    for hc_node in handle_client_nodes:
+        routes.update(_extract_routes_from_func(hc_node, str_consts))
+
+    guarded_imports: set[ast.AST] = set()
+    input_aliases: set[str] = set()
+    calls: list[ast.Call] = []
     external_imports: set[str] = set()
     stdlib_names = sys.stdlib_module_names
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            func = node.func
-            if isinstance(func, ast.Name) and func.id == "input":
-                has_input_call = True
-            elif (
-                isinstance(func, ast.Attribute)
-                and func.attr == "input"
-                and isinstance(func.value, ast.Name)
-                and func.value.id == "builtins"
-            ):
-                has_input_call = True
-        elif isinstance(node, ast.Import):
+        if isinstance(node, ast.Try) and node.handlers:
+            for body_stmt in node.body:
+                for sub in ast.walk(body_stmt):
+                    if isinstance(sub, (ast.Import, ast.ImportFrom)):
+                        guarded_imports.add(sub)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "builtins":
+            for alias in node.names:
+                if alias.name == "input":
+                    input_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Call):
+            calls.append(node)
+
+    has_input_call = False
+    for node in calls:
+        func = node.func
+        if isinstance(func, ast.Name) and (func.id == "input" or func.id in input_aliases):
+            has_input_call = True
+            break
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr == "input"
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "builtins"
+        ):
+            has_input_call = True
+            break
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
             for alias in node.names:
                 top = alias.name.split(".", 1)[0]
-                if top not in stdlib_names and top not in _ALLOWED_LOCAL_IMPORTS:
+                if top not in stdlib_names and not (top in _ALLOWED_LOCAL_IMPORTS and node in guarded_imports):
                     external_imports.add(top)
         elif isinstance(node, ast.ImportFrom):
-            if node.level == 0 and node.module:
+            if node.level != 0:
+                external_imports.add(f"{'.' * node.level}{node.module or ''}")
+            elif node.module:
                 top = node.module.split(".", 1)[0]
-                if top not in stdlib_names and top not in _ALLOWED_LOCAL_IMPORTS:
+                if top not in stdlib_names and not (top in _ALLOWED_LOCAL_IMPORTS and node in guarded_imports):
                     external_imports.add(top)
 
-    has_private_key_marker = any(marker in source for marker in _PRIVATE_KEY_MARKERS)
+    has_private_key_marker = _PRIVATE_KEY_RE.search(source) is not None
 
     return {
         "path": str(path),
@@ -232,7 +283,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     except SyntaxError as exc:
-        print(f"ERROR: syntax error while parsing relay file: {exc}", file=sys.stderr)
+        label = (
+            "upstream"
+            if upstream_path is not None and exc.filename == str(upstream_path) and exc.filename != str(relay_path)
+            else "relay"
+        )
+        print(f"ERROR: syntax error while parsing {label} file: {exc}", file=sys.stderr)
         return 1
 
     if args.json:
