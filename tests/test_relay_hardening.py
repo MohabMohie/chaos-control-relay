@@ -1,0 +1,520 @@
+#!/usr/bin/env python3
+"""Security, reliability, ADR-003 standalone fallback, and v1.3.0 device-manager tests."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import http.server
+import json
+import os
+import socketserver
+import stat
+import tempfile
+import threading
+import time
+import unittest
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+import chaos_control_relay as relay
+from tests.test_relay_v1_1 import TEST_SECRET, _http_call, _make_test_campaign_lease, _ws_client_frame
+
+
+async def _wait_until(predicate: Callable[[], bool], timeout_s: float = 2.0) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = time.monotonic() + timeout_s
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise AssertionError("Timed out waiting for condition")
+        tick: asyncio.Future[None] = loop.create_future()
+        loop.call_later(0.005, lambda f=tick: None if f.done() else f.set_result(None))
+        await tick
+
+
+async def _open_authed_ws(
+    host: str,
+    port: int,
+    secret: str,
+    *,
+    slot: str = "mobile",
+    nickname: str = "s25",
+    key_bytes: bytes = b"hardening-ws-key",
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    reader, writer = await asyncio.open_connection(host, port)
+    key = base64.b64encode(key_bytes).decode("ascii")
+    req = (
+        f"GET /ws?slot={slot}&nickname={nickname} HTTP/1.1\r\n"
+        f"Host: {host}:{port}\r\n"
+        f"Upgrade: websocket\r\n"
+        f"Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {key}\r\n"
+        f"Sec-WebSocket-Version: 13\r\n\r\n"
+    )
+    writer.write(req.encode("ascii"))
+    await writer.drain()
+    status_line = (await reader.readline()).decode("ascii")
+    assert "101" in status_line, f"expected 101, got {status_line}"
+    while (await reader.readline()) not in (b"\r\n", b"\n", b""):
+        pass
+    _, _, raw_ch = await relay._ws_read_frame(reader)
+    nonce = json.loads(raw_ch.decode("utf-8"))["nonce"]
+    sig = hmac.new(secret.encode("utf-8"), nonce.encode("utf-8"), hashlib.sha256).hexdigest()
+    writer.write(
+        _ws_client_frame(
+            0x1,
+            json.dumps({"type": "auth", "hmac": sig, "slot": slot, "nickname": nickname}).encode("utf-8"),
+        )
+    )
+    await writer.drain()
+    _, _, raw_ok = await relay._ws_read_frame(reader)
+    assert json.loads(raw_ok.decode("utf-8"))["type"] == "authed"
+    return reader, writer
+
+
+async def _raw_http_send(host: str, port: int, raw: bytes) -> bytes:
+    reader, writer = await asyncio.open_connection(host, port)
+    try:
+        writer.write(raw)
+        await writer.drain()
+        return await asyncio.wait_for(reader.read(4096), timeout=3.0)
+    finally:
+        writer.close()
+
+
+class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._saved_env = dict(os.environ)
+        self._td = tempfile.TemporaryDirectory()
+        self.state_file = Path(self._td.name) / "devices.json"
+        self.fake_now_ms = 1_800_000_000_000
+        self.state = relay.RelayState(
+            TEST_SECRET,
+            devices_state_path=self.state_file,
+            clock_ms=lambda: self.fake_now_ms,
+        )
+        self.server = await asyncio.start_server(
+            lambda r, w: relay.handle_client(self.state, r, w),
+            "127.0.0.1",
+            0,
+        )
+        self.port = self.server.sockets[0].getsockname()[1]
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self._tasks: list[asyncio.Task[None]] = []
+
+    async def asyncTearDown(self) -> None:
+        for t in self._tasks:
+            t.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        await relay._shutdown_relay_state(self.state)
+        self.server.close()
+        await self.server.wait_closed()
+        self._td.cleanup()
+        os.environ.clear()
+        os.environ.update(self._saved_env)
+
+    def _spawn_phone_echo(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        cmds: list[dict[str, Any]],
+        events: list[dict[str, Any]] | None = None,
+    ) -> None:
+        async def _loop() -> None:
+            try:
+                while True:
+                    _, op, data = await relay._ws_read_frame(reader)
+                    if op == 0x8:
+                        break
+                    if op != 0x1:
+                        continue
+                    msg = json.loads(data.decode("utf-8"))
+                    if "event" in msg:
+                        if events is not None:
+                            events.append(msg)
+                        if msg.get("event") == "remote_disconnect":
+                            break
+                        continue
+                    if msg.get("type") == "rpc":
+                        payload = msg["payload"]
+                        cmds.append(payload)
+                        reply = {
+                            "type": "rpc_result",
+                            "id": msg["id"],
+                            "result": {"ok": True, "echo_cmd": payload.get("cmd")},
+                        }
+                        writer.write(_ws_client_frame(0x1, json.dumps(reply).encode("utf-8")))
+                        await writer.drain()
+            except (asyncio.IncompleteReadError, asyncio.CancelledError, ConnectionError) as exc:
+                self.assertIsNotNone(exc)
+            finally:
+                writer.close()
+
+        self._tasks.append(asyncio.create_task(_loop()))
+
+    async def test_devices_lifecycle_ttl_rename_disconnect_and_atomic_state(self) -> None:
+        events: list[dict[str, Any]] = []
+        cmds: list[dict[str, Any]] = []
+        reader, writer = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET)
+        self._spawn_phone_echo(reader, writer, cmds, events)
+        await _wait_until(self.state.is_mobile_online)
+
+        code, hb = await asyncio.to_thread(
+            _http_call,
+            "POST",
+            f"{self.base_url}/devices/heartbeat",
+            {"slot": "desktop", "nickname": "rog", "platform": "linux"},
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue(hb["online"])
+
+        self.assertTrue(self.state_file.is_file())
+        self.assertEqual(stat.S_IMODE(self.state_file.stat().st_mode), 0o600)
+        self.assertEqual(list(self.state_file.parent.glob("*.tmp")), [])
+
+        self.fake_now_ms += 46_000
+        code, devs = await asyncio.to_thread(_http_call, "GET", f"{self.base_url}/devices")
+        self.assertEqual(code, 200)
+        self.assertFalse(devs["devices"][1]["online"])
+
+        c409, _ = await asyncio.to_thread(
+            _http_call, "POST", f"{self.base_url}/devices/rename", {"slot": "mobile", "new_nickname": "rog"}
+        )
+        self.assertEqual(c409, 409)
+        c200, _ = await asyncio.to_thread(
+            _http_call, "POST", f"{self.base_url}/devices/rename", {"slot": "mobile", "new_nickname": "phone_1"}
+        )
+        self.assertEqual(c200, 200)
+        await _wait_until(lambda: {"event": "device_renamed", "slot": "mobile", "nickname": "phone_1"} in events)
+
+        prev_seen = self.state.devices["mobile"]["last_seen_ms"]
+        self.fake_now_ms += 1_000
+        writer.write(
+            _ws_client_frame(
+                0x1,
+                json.dumps({"type": "device_hello", "slot": "desktop", "nickname": "hijacked", "platform": "windows"}).encode("utf-8"),
+            )
+        )
+        await writer.drain()
+        await _wait_until(lambda: self.state.devices["mobile"]["last_seen_ms"] > prev_seen)
+        _, devs_after = await asyncio.to_thread(_http_call, "GET", f"{self.base_url}/devices")
+        self.assertEqual(devs_after["devices"][1]["nickname"], "rog")
+        self.assertEqual(devs_after["devices"][1]["platform"], "linux")
+
+        c_dd, _ = await asyncio.to_thread(
+            _http_call, "POST", f"{self.base_url}/devices/disconnect", {"slot": "desktop"}
+        )
+        self.assertEqual(c_dd, 200)
+        _, hb_blocked = await asyncio.to_thread(
+            _http_call, "POST", f"{self.base_url}/devices/heartbeat", {"slot": "desktop", "nickname": "rog", "platform": "linux"}
+        )
+        self.assertTrue(hb_blocked["disconnected_by_user"])
+        self.assertFalse(hb_blocked["online"])
+        c_rec, _ = await asyncio.to_thread(
+            _http_call, "POST", f"{self.base_url}/devices/disconnect", {"slot": "desktop", "action": "reconnect"}
+        )
+        self.assertEqual(c_rec, 200)
+
+        c_dm, _ = await asyncio.to_thread(
+            _http_call, "POST", f"{self.base_url}/devices/disconnect", {"slot": "mobile"}
+        )
+        self.assertEqual(c_dm, 200)
+        await _wait_until(lambda: any(e.get("event") == "remote_disconnect" and e.get("slot") == "mobile" for e in events))
+        self.assertFalse(self.state.is_mobile_online())
+
+    async def test_adr003_standalone_guards_phase0_swipes_and_item_groups_deferral(self) -> None:
+        cmds: list[dict[str, Any]] = []
+        reader, writer = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET)
+        self._spawn_phone_echo(reader, writer, cmds)
+        await _wait_until(self.state.is_mobile_online)
+
+        c403, body403 = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}/rpc", {"cmd": "tap", "x": 10, "y": 20})
+        self.assertEqual(c403, 403)
+        self.assertEqual(body403["error_code"], "UNLEASED_MUTATION_FORBIDDEN")
+
+        c_sw, body_sw = await asyncio.to_thread(
+            _http_call,
+            "POST",
+            f"{self.base_url}/batch",
+            {"phase": "INVESTIGATE", "steps": [{"cmd": "swipe", "x1": 100, "y1": 100, "x2": 105, "y2": 105, "duration_ms": 50}]},
+        )
+        self.assertEqual(c_sw, 403)
+        self.assertEqual(body_sw["error_code"], "PHASE0_MUTATION_FORBIDDEN")
+
+        c_ig0, _ = await asyncio.to_thread(
+            _http_call, "POST", f"{self.base_url}/batch", {"phase": "INVESTIGATE", "item_groups": []}
+        )
+        self.assertEqual(c_ig0, 403)
+
+        c_fk, _ = await asyncio.to_thread(
+            _http_call, "POST", f"{self.base_url}/batch", {"phase": "INVESTIGATE", "steps": [{"cmd": "ping", "shell": True}]}
+        )
+        self.assertEqual(c_fk, 403)
+
+        relay._validate_phase0_relay_payload({
+            "phase": "INVESTIGATE",
+            "v": 2,
+            "alg": "ECDSA-P256+AES-256-GCM",
+            "ciphertext_b64": "AAAA",
+            "sig_b64": "BBBB",
+        })
+
+        groups = [
+            {
+                "item_id": "drift_item",
+                "preconditions": {"expect_package": "com.expected.app"},
+                "observed_state": {"package": "com.other.app"},
+                "steps": [{"cmd": "tap", "x": 10, "y": 20}],
+            },
+            {
+                "item_id": "ok_item",
+                "preconditions": {"expect_package": "com.expected.app"},
+                "observed_state": {"package": "com.expected.app"},
+                "steps": [{"cmd": "tap", "x": 30, "y": 40}],
+            },
+        ]
+        lease = _make_test_campaign_lease("camp-h1", groups, now_ms=self.fake_now_ms)
+        c_reg, _ = await asyncio.to_thread(
+            _http_call, "POST", f"{self.base_url}/campaign/register-lease", {"campaign_lease": lease}
+        )
+        self.assertEqual(c_reg, 200)
+
+        c_pdig, body_pdig = await asyncio.to_thread(
+            _http_call,
+            "POST",
+            f"{self.base_url}/batch",
+            {"item_groups": groups, "approved_items": ["tampered"], "campaign_lease": lease},
+        )
+        self.assertEqual(c_pdig, 403)
+        self.assertEqual(body_pdig["error_code"], "PLAN_DIGEST_MISMATCH")
+
+        c_exec, exec_res = await asyncio.to_thread(
+            _http_call,
+            "POST",
+            f"{self.base_url}/batch",
+            {"item_groups": groups, "campaign_lease": lease, "stop_bg_on_complete": True},
+        )
+        self.assertEqual(c_exec, 200)
+        self.assertEqual(exec_res["status"], "COMPLETED_WITH_SKIPS")
+        self.assertEqual(len(exec_res["unexpected_findings"]), 1)
+        self.assertEqual(exec_res["unexpected_findings"][0]["item_id"], "drift_item")
+        self.assertEqual(exec_res["unexpected_findings"][0]["action"], "SKIPPED_LEFT_UNTOUCHED")
+        self.assertEqual([c["cmd"] for c in cmds], ["tap", "stop_bg"])
+        self.assertEqual(cmds[0]["x"], 30)
+
+        c_dup, dup_res = await asyncio.to_thread(
+            _http_call,
+            "POST",
+            f"{self.base_url}/batch",
+            {"item_groups": groups, "campaign_lease": lease},
+        )
+        self.assertEqual(c_dup, 409)
+        self.assertEqual(dup_res["error_code"], "APPROVAL_BUDGET_EXCEEDED")
+
+        ledger = relay.CampaignLeaseLedger(max_entries=16)
+        for i in range(17):
+            l_i = _make_test_campaign_lease(f"c-{i}", [{"cmd": "ping"}], now_ms=self.fake_now_ms)
+            ledger.register_or_verify_wave(l_i, session_id=f"s-{i}", now_ms=self.fake_now_ms)
+        self.assertNotIn("mobile:s-0", ledger._active_session_campaign)
+
+    async def test_require_e2ee_v2_enforced_on_rpc_batch_and_goal(self) -> None:
+        os.environ["CHAOS_REQUIRE_E2EE_V2"] = "1"
+        os.environ["GEMINI_API_KEY"] = "test-key"
+        for path, body in (
+            ("/rpc", {"cmd": "ping"}),
+            ("/batch", {"steps": [{"cmd": "ping"}]}),
+            ("/goal", {"goal": "check screen"}),
+        ):
+            code, res = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}{path}", body)
+            self.assertEqual(code, 403, f"{path} must reject plaintext when CHAOS_REQUIRE_E2EE_V2=1")
+            self.assertIn("CHAOS_REQUIRE_E2EE_V2", res["error"])
+
+    async def test_drive_firewall_pre_claim_dedupe_and_sanitization(self) -> None:
+        with self.assertRaises(relay.DriveSingleOwnerError):
+            relay.verify_drive_file_single_owner({"shared": True})
+        with self.assertRaises(relay.DriveSingleOwnerError):
+            relay.verify_drive_file_single_owner({"ownedByMe": False})
+        with self.assertRaises(relay.DriveSingleOwnerError):
+            relay.verify_drive_file_single_owner({"sharedWithMeTime": "2026-01-01T00:00:00Z"})
+        with self.assertRaises(relay.DriveSingleOwnerError):
+            relay.verify_drive_file_single_owner({"permissions": [{"type": "anyone", "role": "reader"}]})
+        with self.assertRaises(relay.DriveSingleOwnerError):
+            relay.verify_drive_file_single_owner({"appProperties": {"owner_hash": "é-non-ascii"}}, expected_owner_hash="abc")
+        with mock.patch.dict(os.environ, {"CHAOS_OWNER_PBKDF2_SALT_B64": "!!!not-base64!!!"}):
+            with self.assertRaises(relay.DriveSingleOwnerError):
+                relay.verify_drive_file_single_owner(
+                    {"owners": [{"emailAddress": "owner@example.com", "me": True}]},
+                    expected_owner_hash="abc",
+                )
+
+        self.assertEqual(relay._derive_task_id("task-../../evil?.json", {}), "evil")
+        self.assertEqual(relay._drive_query_escape("a'b\\c"), "a\\'b\\\\c")
+
+        reader, writer = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET)
+        self._spawn_phone_echo(reader, writer, [])
+        await _wait_until(self.state.is_mobile_online)
+        os.environ["GDRIVE_CLIENT_ID"] = "cid"
+        os.environ["GDRIVE_CLIENT_SECRET"] = "csec"
+        os.environ["GDRIVE_REFRESH_TOKEN"] = "rtok"
+
+        class FakeDriveClient:
+            def __init__(self) -> None:
+                self.claimed: list[str] = []
+                self.uploaded: list[str] = []
+
+            def get_access_token(self, *_args: str) -> str:
+                return "tok"
+
+            def list_unclaimed_tasks(self, *_args: str) -> list[dict[str, Any]]:
+                return [{"id": "ext-1", "name": "task-shared.json", "shared": True}]
+
+            def claim_file(self, _tok: str, fid: str, _name: str) -> dict[str, Any]:
+                self.claimed.append(fid)
+                return {"id": fid, "name": f"DONE_{_name}"}
+
+            def download_json(self, *_args: str) -> dict[str, Any]:
+                raise AssertionError("must not download rejected file")
+
+            def upload_result(self, _tok: str, _folder: str, task_id: str, _payload: dict[str, Any]) -> dict[str, Any]:
+                self.uploaded.append(task_id)
+                return {"id": "up-1"}
+
+        fake = FakeDriveClient()
+        c1 = await relay.process_drive_queue_once(self.state, drive_client=fake)  # type: ignore[arg-type]
+        c2 = await relay.process_drive_queue_once(self.state, drive_client=fake)  # type: ignore[arg-type]
+        self.assertEqual(c1, 1)
+        self.assertEqual(c2, 0)
+        self.assertEqual(fake.claimed, [])
+        self.assertEqual(fake.uploaded, ["shared"])
+
+    async def test_ws_and_http_security_edge_cases_and_goal_resilience(self) -> None:
+        raw_non_ascii_auth = (
+            b"GET /devices HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Authorization: Bearer \xff\xfe\r\n\r\n"
+        )
+        resp_auth = await _raw_http_send("127.0.0.1", self.port, raw_non_ascii_auth)
+        self.assertTrue(resp_auth.startswith(b"HTTP/1.1 401"))
+
+        too_many_headers = b"GET /healthz HTTP/1.1\r\n" + b"".join(
+            f"X-H-{i}: v\r\n".encode("ascii") for i in range(relay.MAX_HTTP_HEADERS + 2)
+        ) + b"\r\n"
+        resp_431 = await _raw_http_send("127.0.0.1", self.port, too_many_headers)
+        self.assertTrue(resp_431.startswith(b"HTTP/1.1 431"))
+
+        bad_ws_req = (
+            b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
+            b"Connection: Upgrade\r\nSec-WebSocket-Key: not-valid-key\r\n\r\n"
+        )
+        resp_ws400 = await _raw_http_send("127.0.0.1", self.port, bad_ws_req)
+        self.assertTrue(resp_ws400.startswith(b"HTTP/1.1 400"))
+
+        chunked_req = (
+            f"POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TEST_SECRET}\r\n"
+            "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        ).encode("ascii")
+        resp_chunked = await _raw_http_send("127.0.0.1", self.port, chunked_req)
+        self.assertTrue(resp_chunked.startswith(b"HTTP/1.1 400"))
+
+        r_bad, w_bad = await asyncio.open_connection("127.0.0.1", self.port)
+        try:
+            key = base64.b64encode(b"bad-hmac-ws-key!").decode("ascii")
+            w_bad.write(
+                f"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nUpgrade: websocket\r\n"
+                f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode("ascii")
+            )
+            await w_bad.drain()
+            await r_bad.readline()
+            while (await r_bad.readline()) not in (b"\r\n", b"\n", b""):
+                pass
+            await relay._ws_read_frame(r_bad)
+            w_bad.write(_ws_client_frame(0x1, json.dumps({"type": "auth", "hmac": "é-non-ascii"}).encode("utf-8")))
+            await w_bad.drain()
+            _, _, err_raw = await asyncio.wait_for(relay._ws_read_frame(r_bad), timeout=2.0)
+            self.assertEqual(json.loads(err_raw.decode("utf-8"))["error"], "HMAC mismatch")
+        finally:
+            w_bad.close()
+
+        _, w_ping = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=b"ping-limit-wskey")
+        try:
+            await _wait_until(self.state.is_mobile_online)
+            w_ping.write(_ws_client_frame(0x9, b"P" * 126, fin=True))
+            await w_ping.drain()
+            await _wait_until(lambda: self.state.phone_writer is None)
+        finally:
+            w_ping.close()
+
+        c_ms, _ = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}/goal", {"goal": "x", "max_steps": "abc"})
+        self.assertEqual(c_ms, 400)
+        c_tm, _ = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}/rpc", {"cmd": "ping", "timeout_ms": "bad"})
+        self.assertEqual(c_tm, 400)
+
+        _, writer = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=b"cancel-clean-key")
+        await _wait_until(self.state.is_mobile_online)
+        act_task = asyncio.create_task(relay.send_phone_action(self.state, {"cmd": "ping"}, timeout_s=10.0))
+        await _wait_until(lambda: len(self.state.pending) == 1)
+        act_task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await act_task
+        self.assertEqual(len(self.state.pending), 0)
+
+        os.environ["GEMINI_API_KEY"] = "test-key"
+        with mock.patch.object(relay, "_call_gemini_generate_content", side_effect=RuntimeError("upstream 500")):
+            c_502, b_502 = await asyncio.to_thread(
+                _http_call,
+                "POST",
+                f"{self.base_url}/goal",
+                {"goal": "read screen", "stop_bg_on_complete": False},
+            )
+        self.assertEqual(c_502, 502)
+        self.assertFalse(b_502["ok"])
+
+        class BigHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                body = b"X" * 2048
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+
+        httpd = Server(("127.0.0.1", 0), BigHandler)
+        t = threading.Thread(target=lambda: httpd.serve_forever(poll_interval=0.02), daemon=True)
+        t.start()
+        try:
+            with self.assertRaises(RuntimeError):
+                relay._http_request_bytes(
+                    "GET",
+                    f"http://127.0.0.1:{httpd.server_address[1]}/big",
+                    {},
+                    max_response_bytes=512,
+                )
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            t.join(timeout=2.0)
+
+        script = [
+            {"candidates": [{"content": {"role": "model", "parts": [{"functionCall": {"name": "tap", "args": {"x": "oops", "y": 10}}}]}}]},
+            {"candidates": [{"content": {"role": "model", "parts": [{"functionCall": {"name": "finish_task", "args": {"summary": "recovered"}}}]}}]},
+        ]
+        with mock.patch.object(relay, "_call_gemini_generate_content", side_effect=script):
+            g_res = await relay.run_goal_loop(self.state, "test", "key", stop_bg_on_complete=False)
+        self.assertTrue(g_res["ok"])
+        self.assertEqual(g_res["summary"], "recovered")
+
+        writer.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

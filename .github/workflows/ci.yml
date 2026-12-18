@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Syntax, Unit Tests & Public Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Check Python syntax
+        run: python3 -m py_compile chaos_control_relay.py scripts/print_render_drive_env.py tests/test_relay_v1_1.py tests/test_relay_hardening.py
+
+      - name: Check public config hygiene and zero interactive input()
+        run: |
+          python3 - <<'PY'
+          import ast, pathlib, re, sys
+
+          errors = []
+          render_txt = pathlib.Path("render.yaml").read_text(encoding="utf-8")
+          for m in re.finditer(r"^\s*value:\s*([A-Za-z0-9_-]{20,})\s*$", render_txt, flags=re.MULTILINE):
+              val = m.group(1)
+              if not val.startswith("REPLACE_WITH_"):
+                  errors.append(f"render.yaml contains hardcoded ID/value: {val[:8]}...")
+
+          tree = ast.parse(pathlib.Path("chaos_control_relay.py").read_text(encoding="utf-8"))
+          for node in ast.walk(tree):
+              if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "input":
+                  errors.append(f"chaos_control_relay.py:{node.lineno} forbids interactive input()")
+
+          if errors:
+              for err in errors:
+                  print(f"[FAIL] {err}", file=sys.stderr)
+              sys.exit(1)
+          print("[PASS] Public config hygiene and non-interactive checks passed.")
+          PY
+
+      - name: Run unit and integration tests
+        run: python3 -m unittest discover -s tests -v

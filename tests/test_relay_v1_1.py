@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit and integration tests for ChaosControl Cloud Relay v1.1.1."""
+"""Unit and integration tests for ChaosControl Cloud Relay v1.3.0."""
 
 from __future__ import annotations
 
@@ -25,6 +25,36 @@ import chaos_control_relay as relay
 from scripts.print_render_drive_env import extract_drive_env_from_rclone
 
 TEST_SECRET = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+
+
+def _make_test_campaign_lease(
+    campaign_id: str,
+    steps: list[dict[str, Any]],
+    *,
+    wave_index: int = 0,
+    max_waves: int = 4,
+    ttl_ms: int = 300_000,
+    plan_digest_sha256: str | None = None,
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    ts = int(now_ms if now_ms is not None else round(time.time() * 1000))
+    canonical_steps = json.dumps(steps, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    steps_sha = hashlib.sha256(canonical_steps).hexdigest()
+    return {
+        "schema_version": "3.2",
+        "campaign_id": campaign_id,
+        "plan_digest_sha256": plan_digest_sha256 or steps_sha,
+        "steps_sha256": steps_sha,
+        "issued_at_ms": ts,
+        "expires_at_ms": ts + ttl_ms,
+        "wave_index": wave_index,
+        "max_waves": max_waves,
+        "max_approval_budget": 1,
+        "approvals_consumed": 1,
+        "mid_run_approval_policy": "FORBIDDEN",
+        "post_run_approval_policy": "FORBIDDEN",
+        "unexpected_policy": "SKIP_AND_DEFER_TO_END_REPORT",
+    }
 
 
 def _ws_client_frame(opcode: int, payload: bytes, *, fin: bool = True) -> bytes:
@@ -337,14 +367,16 @@ class RelayV11Tests(unittest.IsolatedAsyncioTestCase):
         await self._attach_phone()
 
         t0 = time.monotonic()
+        batch_steps = [
+            {"cmd": "start_bg"},
+            {"cmd": "launch", "package": "org.wikipedia"},
+            {"cmd": "wait_ms", "ms": 60},
+            {"cmd": "tap", "x": 540, "y": 1200},
+        ]
         batch_payload = {
-            "steps": [
-                {"cmd": "start_bg"},
-                {"cmd": "launch", "package": "org.wikipedia"},
-                {"cmd": "wait_ms", "ms": 60},
-                {"cmd": "tap", "x": 540, "y": 1200},
-            ],
+            "steps": batch_steps,
             "stop_bg_on_complete": True,
+            "campaign_lease": _make_test_campaign_lease("camp-v11-batch", batch_steps),
         }
         code, res = await asyncio.to_thread(
             _http_call,
@@ -510,6 +542,12 @@ class RelayV11Tests(unittest.IsolatedAsyncioTestCase):
         queue_folder = relay.DEFAULT_GDRIVE_QUEUE_FOLDER_ID
         results_folder = relay.DEFAULT_GDRIVE_RESULTS_FOLDER_ID
 
+        drive_steps = [
+            {"cmd": "start_bg"},
+            {"cmd": "deeplink", "uri": "https://automatest.org"},
+            {"cmd": "wait_ms", "ms": 20},
+            {"cmd": "tree", "max_nodes": 30},
+        ]
         self.mock_api.files["file_001"] = {
             "name": "task-alpha42.json",
             "parent": queue_folder,
@@ -517,12 +555,8 @@ class RelayV11Tests(unittest.IsolatedAsyncioTestCase):
             "trashed": False,
             "content": {
                 "task_id": "alpha42",
-                "steps": [
-                    {"cmd": "start_bg"},
-                    {"cmd": "deeplink", "uri": "https://automatest.org"},
-                    {"cmd": "wait_ms", "ms": 20},
-                    {"cmd": "tree", "max_nodes": 30},
-                ],
+                "steps": drive_steps,
+                "campaign_lease": _make_test_campaign_lease("camp-drive-alpha42", drive_steps),
                 "stop_bg_on_complete": True,
             },
         }
