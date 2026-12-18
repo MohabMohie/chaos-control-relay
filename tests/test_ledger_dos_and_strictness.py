@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import os
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -500,6 +501,202 @@ class LedgerDosAndStrictnessTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.state._pending_owners, {})
         finally:
             w_to.close()
+
+    async def test_t3_ledger_atomicity_snapshots_and_bounds(self) -> None:
+        ts = self.fake_now_ms
+        self.assertEqual(relay.CampaignLeaseLedger(max_entries=99999)._max_entries, 4096)
+
+        ledger = relay.CampaignLeaseLedger()
+        long_sid = "s" * 257
+        sid_lease = _make_test_campaign_lease("sid-long", [{"cmd": "ping"}], now_ms=ts)
+        with self.assertRaises(ValueError):
+            ledger.register_or_verify_wave(sid_lease, device_id="mobile", session_id=long_sid, now_ms=ts)
+        with self.assertRaises(ValueError):
+            ledger.verify_active_step_lease(sid_lease, device_id="mobile", session_id=long_sid, now_ms=ts)
+        self.assertEqual(ledger._entries, {})
+        self.assertEqual(ledger._active_session_campaign, {})
+
+        w0 = _make_test_campaign_lease("atom-w", [{"cmd": "ping"}], wave_index=0, max_waves=4, now_ms=ts)
+        w0.pop("steps_sha256")
+        ledger.register_or_verify_wave(w0, device_id="mobile", session_id="", now_ms=ts)
+        for label, bad_wave, bad_sid in (
+            ("max_waves_mismatch", {**w0, "wave_index": 1, "max_waves": 5, "steps_sha256": "a" * 64}, "sess-bad-w"),
+            ("dup_wave0", {**w0, "wave_index": 0, "steps_sha256": "b" * 64}, "sess-bad-w0"),
+        ):
+            with self.subTest(case=label):
+                with self.assertRaises(relay.CampaignBudgetConflictError):
+                    ledger.register_or_verify_wave(bad_wave, device_id="mobile", session_id=bad_sid, now_ms=ts)
+                rec_w = ledger._entries[("mobile", "atom-w")]
+                self.assertEqual(rec_w["session_key"], "")
+                self.assertEqual(rec_w["steps_sha256"], "")
+                self.assertNotIn(f"mobile:{bad_sid}", ledger._active_session_campaign)
+
+        with self.assertRaises(relay.CampaignBudgetConflictError):
+            ledger.verify_active_step_lease(
+                {**w0, "steps_sha256": "c" * 64},
+                device_id="mobile",
+                session_id="sess-bad-s1",
+                now_ms=ts,
+            )
+        rec_w = ledger._entries[("mobile", "atom-w")]
+        self.assertEqual(rec_w["session_key"], "")
+        self.assertEqual(rec_w["steps_sha256"], "")
+        self.assertNotIn("mobile:sess-bad-s1", ledger._active_session_campaign)
+
+        s0 = _make_test_campaign_lease("atom-s", [{"cmd": "ping"}], wave_index=0, max_waves=4, now_ms=ts)
+        orig_s0_sha = s0["steps_sha256"]
+        ledger.register_or_verify_wave(s0, device_id="mobile", session_id="", now_ms=ts)
+        with self.assertRaises(relay.CampaignBudgetConflictError):
+            ledger.verify_active_step_lease(
+                {**s0, "steps_sha256": "d" * 64},
+                device_id="mobile",
+                session_id="sess-bad-s2",
+                now_ms=ts,
+            )
+        rec_s = ledger._entries[("mobile", "atom-s")]
+        self.assertEqual(rec_s["session_key"], "")
+        self.assertEqual(rec_s["steps_sha256"], orig_s0_sha)
+        self.assertNotIn("mobile:sess-bad-s2", ledger._active_session_campaign)
+
+        reg_lease = _make_test_campaign_lease("snap-reg", [{"cmd": "ping"}], wave_index=0, max_waves=4, now_ms=ts)
+        snap_reg0 = ledger.register_or_verify_wave(reg_lease, device_id="mobile", session_id="s-snap-reg", now_ms=ts)
+        orig_reg_pdig = snap_reg0["plan_digest_sha256"]
+        snap_reg0["plan_digest_sha256"] = "0" * 64
+        snap_reg0["max_waves"] = 999
+        reg_after = ledger.get_active_entry("snap-reg", device_id="mobile", now_ms=ts)
+        self.assertIsNotNone(reg_after)
+        self.assertEqual(reg_after["plan_digest_sha256"], orig_reg_pdig)
+        self.assertEqual(reg_after["max_waves"], 4)
+
+        step_lease = _make_test_campaign_lease("snap-step", [{"cmd": "ping"}], wave_index=0, max_waves=4, now_ms=ts)
+        snap_step = ledger.verify_active_step_lease(
+            step_lease,
+            device_id="mobile",
+            session_id="s-snap-step",
+            now_ms=ts,
+            approved_steps=[{"cmd": "ping"}],
+        )
+        orig_digests = set(snap_step["approved_step_digests"])
+        orig_step_sha = snap_step["steps_sha256"]
+        self.assertEqual(len(orig_digests), 1)
+        snap_step["approved_step_digests"].add("e" * 64)
+        snap_step["steps_sha256"] = "f" * 64
+
+        snap_get = ledger.get_active_entry("snap-step", device_id="mobile", now_ms=ts)
+        self.assertIsNotNone(snap_get)
+        self.assertEqual(snap_get["approved_step_digests"], orig_digests)
+        self.assertEqual(snap_get["steps_sha256"], orig_step_sha)
+        snap_get["approved_step_digests"].clear()
+        snap_get["steps_sha256"] = "1" * 64
+
+        snap_reg1 = ledger.register_or_verify_wave(
+            {**step_lease, "wave_index": 1},
+            device_id="mobile",
+            session_id="s-snap-step",
+            now_ms=ts,
+        )
+        self.assertEqual(snap_reg1["approved_step_digests"], orig_digests)
+        snap_reg1["approved_step_digests"].clear()
+
+        snap_step2 = ledger.verify_active_step_lease(
+            {**step_lease, "wave_index": 1},
+            device_id="mobile",
+            session_id="s-snap-step",
+            now_ms=ts,
+        )
+        self.assertEqual(snap_step2["approved_step_digests"], orig_digests)
+        snap_step2["approved_step_digests"].add("2" * 64)
+
+        snap_final = ledger.get_active_entry("snap-step", device_id="mobile", now_ms=ts)
+        self.assertIsNotNone(snap_final)
+        self.assertEqual(snap_final["approved_step_digests"], orig_digests)
+        self.assertEqual(snap_final["steps_sha256"], orig_step_sha)
+
+    async def test_t3_http_framing_and_limits(self) -> None:
+        big_hdr = b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Big: " + b"a" * (64 * 1024 + 256) + b"\r\n\r\n"
+        resp_431 = await _raw_http_send("127.0.0.1", self.port, big_hdr)
+        self.assertTrue(resp_431.startswith(b"HTTP/1.1 431"), f"single header >64K: got {resp_431[:64]!r}")
+
+        for label, pad_len in (("req_line_gt_16k", 16 * 1024 + 256), ("req_line_gt_64k", 64 * 1024 + 256)):
+            with self.subTest(case=label):
+                raw_rl = b"GET /healthz?" + b"a" * pad_len + b" HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                resp_414 = await _raw_http_send("127.0.0.1", self.port, raw_rl)
+                self.assertTrue(resp_414.startswith(b"HTTP/1.1 414"), f"{label}: got {resp_414[:64]!r}")
+
+        bad_cases = {
+            "space_before_colon": (
+                f"POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                f"Authorization: Bearer {TEST_SECRET}\r\n"
+                f"Content-Length : 2\r\n\r\n{{}}"
+            ).encode("ascii"),
+            "embedded_cr": b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Cr: a\rb\r\n\r\n",
+        }
+        for label, raw_req in bad_cases.items():
+            with self.subTest(case=label):
+                resp_400 = await _raw_http_send("127.0.0.1", self.port, raw_req)
+                self.assertTrue(resp_400.startswith(b"HTTP/1.1 400"), f"{label}: got {resp_400[:64]!r}")
+
+        r_eof, w_eof = await asyncio.open_connection("127.0.0.1", self.port)
+        try:
+            w_eof.write(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+            await w_eof.drain()
+            w_eof.write_eof()
+            resp_eof = await asyncio.wait_for(r_eof.read(4096), timeout=3.0)
+        finally:
+            w_eof.close()
+        self.assertTrue(resp_eof.startswith(b"HTTP/1.1 400"), f"truncated_eof: got {resp_eof[:64]!r}")
+
+    async def test_t3_preauth_ws_dos_hardening(self) -> None:
+        reject_cases = (
+            ("reserved_0x3", _ws_client_frame(0x3, b""), b"t3-ws-res-03-k01"),
+            ("reserved_0xB", _ws_client_frame(0xB, b""), b"t3-ws-res-0b-k01"),
+            ("malformed_json", _ws_client_frame(0x1, b"{not-json"), b"t3-ws-badjson-k1"),
+            ("non_auth_dict", _ws_client_frame(0x1, b'{"type":"ping"}'), b"t3-ws-nonauth-k1"),
+            ("ctl_len_126_no_payload", b"\x89\xfe" + struct.pack("!H", 126), b"t3-ws-ctl126-k01"),
+        )
+        for label, frame, ws_key in reject_cases:
+            with self.subTest(case=label):
+                r_ws, w_ws, _ = await _ws_open_challenge("127.0.0.1", self.port, key_bytes=ws_key)
+                try:
+                    w_ws.write(frame)
+                    await w_ws.drain()
+                    await self._assert_ws_closed(r_ws)
+                    self.assertFalse(self.state.is_mobile_online())
+                finally:
+                    w_ws.close()
+
+        r_ping, w_ping, _ = await _ws_open_challenge("127.0.0.1", self.port, key_bytes=b"t3-ws-ping-key01")
+        try:
+            for i in (1, 2):
+                payload = f"p{i}".encode("ascii")
+                w_ping.write(_ws_client_frame(0x9, payload))
+                await w_ping.drain()
+                _, op, pong = await asyncio.wait_for(relay._ws_read_frame(r_ping), timeout=2.0)
+                self.assertEqual(op, 0xA)
+                self.assertEqual(pong, payload)
+            w_ping.write(_ws_client_frame(0x9, b"p3"))
+            await w_ping.drain()
+            await self._assert_ws_closed(r_ping)
+            self.assertFalse(self.state.is_mobile_online())
+        finally:
+            w_ping.close()
+
+    async def test_t3_batch_step_bool_and_non_string_phase(self) -> None:
+        cmds: list[dict[str, Any]] = []
+        r_mob, w_mob = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=b"t3-batch-val-k01")
+        self._spawn_phone_echo(r_mob, w_mob, cmds)
+        await _wait_until(self.state.is_mobile_online)
+
+        cases = (
+            ("batch_step_continue_on_error_str", "/batch", {"steps": [{"cmd": "ping"}, {"cmd": "ping", "continue_on_error": "false"}]}),
+            ("rpc_non_string_phase", "/rpc", {"cmd": "ping", "phase": ["INVESTIGATE"]}),
+            ("batch_non_string_phase", "/batch", {"steps": [{"cmd": "ping"}], "phase": ["INVESTIGATE"]}),
+        )
+        for label, path, body in cases:
+            with self.subTest(case=label):
+                code, _ = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}{path}", body)
+                self.assertEqual(code, 400)
+        self.assertEqual(cmds, [])
 
 
 if __name__ == "__main__":
