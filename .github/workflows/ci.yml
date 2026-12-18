@@ -13,6 +13,7 @@ jobs:
   verify:
     name: Syntax, Unit Tests & Public Hygiene
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -25,24 +26,111 @@ jobs:
           python-version: "3.12"
 
       - name: Check Python syntax
-        run: python3 -m py_compile chaos_control_relay.py scripts/print_render_drive_env.py tests/test_relay_v1_1.py tests/test_relay_hardening.py
+        run: |
+          python3 - <<'PY'
+          import pathlib, py_compile, sys
+
+          root = pathlib.Path(".")
+          skip = {".git", "__pycache__", ".venv"}
+          files = sorted(
+              p
+              for p in root.rglob("*.py")
+              if p.is_file() and not any(part in skip for part in p.parts)
+          )
+          if not files:
+              print("[FAIL] No Python files discovered to compile.", file=sys.stderr)
+              sys.exit(1)
+          for path in files:
+              py_compile.compile(str(path), doraise=True)
+          print(f"[PASS] Compiled {len(files)} Python file(s).")
+          PY
 
       - name: Check public config hygiene and zero interactive input()
         run: |
           python3 - <<'PY'
           import ast, pathlib, re, sys
 
+          root = pathlib.Path(".")
+          skip = {".git", "__pycache__", ".venv"}
+          py_files = sorted(
+              p
+              for p in root.rglob("*.py")
+              if p.is_file() and not any(part in skip for part in p.parts)
+          )
+
           errors = []
           render_txt = pathlib.Path("render.yaml").read_text(encoding="utf-8")
-          for m in re.finditer(r"""^\s*value:\s*["']?([A-Za-z0-9_-]{20,})["']?\s*$""", render_txt, flags=re.MULTILINE):
-              val = m.group(1)
-              if not val.startswith("REPLACE_WITH_"):
-                  errors.append(f"render.yaml contains hardcoded ID/value: {val[:8]}...")
+          for lineno, raw_line in enumerate(render_txt.splitlines(), 1):
+              m = re.match(r"^\s*(?:-\s*)?value:\s*(.*)$", raw_line)
+              if not m:
+                  continue
+              rest = m.group(1).strip()
+              if rest.startswith('"'):
+                  qm = re.match(r'^"((?:[^"\\]|\\.)*)"(?:\s*(?:#.*)?)$', rest)
+                  val = qm.group(1) if qm else rest
+              elif rest.startswith("'"):
+                  qm = re.match(r"^'((?:[^']|'')*)'(?:\s*(?:#.*)?)$", rest)
+                  val = qm.group(1) if qm else rest
+              else:
+                  val = rest.split("#", 1)[0].strip()
+              if val and not val.startswith("REPLACE_WITH_"):
+                  errors.append(f"render.yaml:{lineno} contains hardcoded value: {val[:8]}...")
 
-          tree = ast.parse(pathlib.Path("chaos_control_relay.py").read_text(encoding="utf-8"))
-          for node in ast.walk(tree):
-              if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "input":
-                  errors.append(f"chaos_control_relay.py:{node.lineno} forbids interactive input()")
+          for py_path in py_files:
+              tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+              builtin_aliases = {"builtins", "__builtins__"}
+              input_aliases = {"input"}
+              for node in ast.walk(tree):
+                  if isinstance(node, ast.Import):
+                      for alias in node.names:
+                          if alias.name == "builtins":
+                              builtin_aliases.add(alias.asname or alias.name)
+                  elif isinstance(node, ast.ImportFrom) and node.module == "builtins":
+                      for alias in node.names:
+                          if alias.name == "input":
+                              input_aliases.add(alias.asname or alias.name)
+                              errors.append(
+                                  f"{py_path.as_posix()}:{node.lineno} forbids importing builtins.input"
+                              )
+              for node in ast.walk(tree):
+                  if not isinstance(node, ast.Call):
+                      continue
+                  if isinstance(node.func, ast.Name) and node.func.id in input_aliases:
+                      errors.append(f"{py_path.as_posix()}:{node.lineno} forbids interactive input()")
+                  elif (
+                      isinstance(node.func, ast.Attribute)
+                      and node.func.attr == "input"
+                      and isinstance(node.func.value, ast.Name)
+                      and node.func.value.id in builtin_aliases
+                  ):
+                      errors.append(f"{py_path.as_posix()}:{node.lineno} forbids interactive builtins.input()")
+
+          scan_targets = [
+              *py_files,
+              pathlib.Path("README.md"),
+              pathlib.Path("render.yaml"),
+              pathlib.Path("requirements.txt"),
+          ]
+          local_path_re = re.compile(
+              r"(?<![A-Za-z0-9._-])/(?:home|media|Users|root)/|(?i:[A-Za-z]:\\+Users\\+)"
+          )
+          pem_re = re.compile("-----" + "BEGIN " + r"(?:[A-Z0-9 ]+ )?" + "PRIVATE " + "KEY" + "-----")
+          email_re = re.compile(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)\b")
+          allowed_email_domains = {"example.com", "example.org", "example.net"}
+
+          for path in scan_targets:
+              text = path.read_text(encoding="utf-8")
+              label = path.as_posix()
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  pm = local_path_re.search(line)
+                  if pm:
+                      errors.append(f"{label}:{lineno} contains local absolute path prefix {pm.group(0)}")
+                  if pem_re.search(line):
+                      errors.append(f"{label}:{lineno} contains PEM private key marker")
+                  for em in email_re.finditer(line):
+                      domain = em.group(1).lower()
+                      if domain not in allowed_email_domains and not re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", domain):
+                          errors.append(f"{label}:{lineno} contains non-RFC2606 email domain @{domain}")
 
           if errors:
               for err in errors:
@@ -50,6 +138,9 @@ jobs:
               sys.exit(1)
           print("[PASS] Public config hygiene and non-interactive checks passed.")
           PY
+
+      - name: Check standalone relay contract
+        run: python3 scripts/check_relay_parity.py
 
       - name: Run unit and integration tests
         run: python3 -m unittest discover -s tests -v

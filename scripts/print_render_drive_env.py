@@ -30,7 +30,8 @@ def extract_drive_env_from_rclone(
         raise FileNotFoundError(f"rclone config file not found: {config_path}")
 
     parser = configparser.RawConfigParser()
-    parser.read(config_path, encoding="utf-8")
+    with config_path.open(encoding="utf-8") as fh:
+        parser.read_file(fh)
 
     drive_sections = [
         sec for sec in parser.sections()
@@ -47,11 +48,20 @@ def extract_drive_env_from_rclone(
                 f"Remote '{target}' not found in {config_path}. "
                 f"Available Drive remotes: {', '.join(drive_sections)}"
             )
+        if target not in drive_sections:
+            raise ValueError(
+                f"Remote '{target}' is not a Google Drive remote in {config_path}. "
+                f"Available Drive remotes: {', '.join(drive_sections)}"
+            )
         chosen = target
     else:
-        # Prefer a drive remote that already carries an explicit client_id + token
+        # Prefer a drive remote that already carries client_id, client_secret, and token
         for sec in drive_sections:
-            if parser.get(sec, "client_id", fallback="").strip() and parser.get(sec, "token", fallback="").strip():
+            if (
+                parser.get(sec, "client_id", fallback="").strip()
+                and parser.get(sec, "client_secret", fallback="").strip()
+                and parser.get(sec, "token", fallback="").strip()
+            ):
                 chosen = sec
                 break
         if chosen is None:
@@ -68,7 +78,13 @@ def extract_drive_env_from_rclone(
     except json.JSONDecodeError as exc:
         raise ValueError(f"Remote [{chosen}] has malformed JSON in 'token': {exc}") from exc
 
-    refresh_token = str(token_obj.get("refresh_token") or "").strip()
+    if not isinstance(token_obj, dict):
+        raise ValueError(f"Remote [{chosen}] 'token' JSON must be an object.")
+
+    raw_refresh = token_obj.get("refresh_token")
+    if not isinstance(raw_refresh, str):
+        raise ValueError(f"Remote [{chosen}] token JSON does not contain a string 'refresh_token'.")
+    refresh_token = raw_refresh.strip()
     if not refresh_token:
         raise ValueError(f"Remote [{chosen}] token JSON does not contain a 'refresh_token'.")
 
@@ -83,7 +99,7 @@ def extract_drive_env_from_rclone(
 
 
 def _mask(val: str) -> str:
-    if len(val) <= 10:
+    if len(val) <= 20:
         return "***" if val else "<EMPTY>"
     return f"{val[:6]}...{val[-4:]}"
 
