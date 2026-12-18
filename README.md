@@ -30,7 +30,8 @@ Zero-dependency Python 3.11+ `asyncio` WebSocket & HTTPS relay for **ChaosContro
 | `GDRIVE_QUEUE_FOLDER_ID` | Optional | `REPLACE_WITH_GDRIVE_QUEUE_FOLDER_ID` | Private single-owner Google Drive folder ID polled for unclaimed `task-*.json` files (single-owner check runs before `DONE_` rename). |
 | `GDRIVE_RESULTS_FOLDER_ID` | Optional | `REPLACE_WITH_GDRIVE_RESULTS_FOLDER_ID` | Private Google Drive folder ID where `result-<task_id>.json` outputs are uploaded via multipart REST API. |
 | `CHAOS_REQUIRE_E2EE_V2` | Optional | `false` | When truthy (`1`/`true`/`yes`), rejects plaintext `/rpc`, `/batch`, `/goal`, and Drive task payloads (`403`). |
-| `OWNER_ECDSA_SPKI_B64` | Optional | — | Owner ECDSA P-256 SPKI for edge signature pre-admission. **Note:** standalone deployment without `security.chaos_crypto` fails closed (`403`) when this variable is set. |
+| `OWNER_ECDSA_SPKI_B64` | Optional | — | Owner ECDSA P-256 SPKI for edge signature and TTL pre-admission of `ChaosEnvelope v2/v3`. Verified standalone via pure-stdlib verify-only NIST P-256 (zero external deps, zero private keys, zero AES decryption keys). |
+| `CHAOS_REVOKED_SPKIS` | Optional | — | Comma-separated 64-hex revoked target device SPKI SHA-256 pins rejected at the relay edge for `ChaosEnvelope v3`. |
 | `CHAOS_EXPECTED_OWNER_HASH` | Optional | — | Expected PBKDF2-SHA256 owner hash enforced by the Drive single-owner metadata firewall and edge envelope check. |
 | `CHAOS_OWNER_PBKDF2_SALT_B64` | Optional | — | Base64 PBKDF2 salt used to derive `owner_hash` from Drive `owners[0].emailAddress` when `appProperties.owner_hash` is absent. |
 | `CHAOS_IDLE_BG_TIMEOUT_S` | Optional | `90` | Idle VirtualDisplay auto-release timeout in seconds. |
