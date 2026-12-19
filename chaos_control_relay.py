@@ -88,12 +88,10 @@ _TASK_ID_SANITIZE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _HTTP_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 WS_SEND_TIMEOUT_S = 5.0
-_DIRECT_ENVELOPE_DISALLOWED_KEYS: frozenset[str] = frozenset({
-    "cmd",
-    "steps",
-    "item_groups",
-    "waves",
-}) | _FORBIDDEN_PAYLOAD_KEYS
+_ACTION_CONTAINER_KEYS: frozenset[str] = frozenset({"steps", "item_groups", "waves"})
+_DIRECT_ENVELOPE_DISALLOWED_KEYS: frozenset[str] = (
+    frozenset({"cmd"}) | _ACTION_CONTAINER_KEYS | _FORBIDDEN_PAYLOAD_KEYS
+)
 
 DESKTOP_HEARTBEAT_TTL_MS = 45_000
 DEVICE_NICKNAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,23}$")
@@ -1396,6 +1394,58 @@ class CampaignLeaseLedger:
         for k in expired:
             self._drop_entry(k)
 
+    def _parse_and_validate_lease_fields(
+        self,
+        lease_dict: dict[str, Any],
+        *,
+        ts: int,
+        require_steps_sha: bool,
+        conflict_on_window: bool,
+    ) -> tuple[str, str, str, int, int, int, int]:
+        cid = str(lease_dict.get("campaign_id") or "").strip()
+        pdig = str(lease_dict.get("plan_digest_sha256") or "").strip().lower()
+        lease_steps_sha = str(lease_dict.get("steps_sha256") or "").strip().lower()
+        wave_idx = _require_strict_int(lease_dict.get("wave_index", 0), "wave_index")
+        max_waves = _require_strict_int(lease_dict.get("max_waves", 16), "max_waves")
+        raw_issued = lease_dict.get("issued_at_ms")
+        if "issued_at_ms" not in lease_dict or not isinstance(raw_issued, int) or isinstance(raw_issued, bool):
+            raise ValueError("campaign_lease issued_at_ms must be an integer")
+        issued_at_ms = raw_issued
+        expires_at_ms = _require_strict_int(lease_dict.get("expires_at_ms", 0), "expires_at_ms")
+        max_budget = _require_strict_int(lease_dict.get("max_approval_budget", 1), "max_approval_budget")
+        consumed = _require_strict_int(lease_dict.get("approvals_consumed", 1), "approvals_consumed")
+        mid_pol = str(lease_dict.get("mid_run_approval_policy") or "")
+        post_pol = str(lease_dict.get("post_run_approval_policy") or "")
+
+        if not cid or len(cid) > 128 or not _HEX64_RE.fullmatch(pdig):
+            raise ValueError("campaign_lease missing valid campaign_id (<=128 chars) or 64-hex plan_digest_sha256")
+        if require_steps_sha:
+            if not _HEX64_RE.fullmatch(lease_steps_sha):
+                raise ValueError("STEPS_DIGEST_MISMATCH: /rpc campaign_lease requires 64-hex steps_sha256")
+        elif lease_steps_sha and not _HEX64_RE.fullmatch(lease_steps_sha):
+            raise ValueError("STEPS_DIGEST_MISMATCH: campaign_lease steps_sha256 must be 64 lowercase hex chars")
+        if max_budget != 1 or consumed != 1 or mid_pol != "FORBIDDEN" or post_pol != "FORBIDDEN":
+            raise CampaignBudgetConflictError(
+                "APPROVAL_BUDGET_EXCEEDED: MAX_APPROVALS=1 and mid/post FORBIDDEN required"
+            )
+        ttl = expires_at_ms - issued_at_ms
+        win_exc = CampaignBudgetConflictError if conflict_on_window else ValueError
+        if ttl <= 0 or ttl > _MAX_CAMPAIGN_LEASE_TTL_MS:
+            raise win_exc(
+                f"TTL_WINDOW_INVALID: CampaignApprovalLease TTL {ttl}ms outside (0, {_MAX_CAMPAIGN_LEASE_TTL_MS}]ms"
+            )
+        if issued_at_ms > ts + _MAX_FUTURE_SKEW_MS:
+            raise win_exc(
+                "CLOCK_SKEW_EXCEEDED: CampaignApprovalLease issued_at_ms exceeds +30s future clock-skew bound"
+            )
+        if ts > expires_at_ms:
+            raise win_exc("CampaignApprovalLease has expired")
+        if max_waves < 1 or max_waves > 64:
+            raise win_exc(f"max_waves ({max_waves}) out of [1, 64]")
+        if wave_idx < 0 or wave_idx >= max_waves:
+            raise win_exc(f"wave_index {wave_idx} out of [0, {max_waves})")
+        return cid, pdig, lease_steps_sha, wave_idx, max_waves, issued_at_ms, expires_at_ms
+
     def register_or_verify_wave(
         self,
         lease_dict: dict[str, Any],
@@ -1414,41 +1464,14 @@ class CampaignLeaseLedger:
         ts = int(now_ms if now_ms is not None else round(time.time() * 1000))
         self._evict_expired(ts)
 
-        cid = str(lease_dict.get("campaign_id") or "").strip()
-        pdig = str(lease_dict.get("plan_digest_sha256") or "").strip().lower()
-        wave_idx = _require_strict_int(lease_dict.get("wave_index", 0), "wave_index")
-        max_waves = _require_strict_int(lease_dict.get("max_waves", 16), "max_waves")
-        raw_issued = lease_dict.get("issued_at_ms")
-        if "issued_at_ms" not in lease_dict or not isinstance(raw_issued, int) or isinstance(raw_issued, bool):
-            raise ValueError("campaign_lease issued_at_ms must be an integer")
-        issued_at_ms = raw_issued
-        expires_at_ms = _require_strict_int(lease_dict.get("expires_at_ms", 0), "expires_at_ms")
-        max_budget = _require_strict_int(lease_dict.get("max_approval_budget", 1), "max_approval_budget")
-        consumed = _require_strict_int(lease_dict.get("approvals_consumed", 1), "approvals_consumed")
-        mid_pol = str(lease_dict.get("mid_run_approval_policy") or "")
-        post_pol = str(lease_dict.get("post_run_approval_policy") or "")
-
-        if not cid or len(cid) > 128 or not _HEX64_RE.fullmatch(pdig):
-            raise ValueError("campaign_lease missing valid campaign_id (<=128 chars) or 64-hex plan_digest_sha256")
-        if max_budget != 1 or consumed != 1 or mid_pol != "FORBIDDEN" or post_pol != "FORBIDDEN":
-            raise CampaignBudgetConflictError(
-                "APPROVAL_BUDGET_EXCEEDED: MAX_APPROVALS=1 and mid/post FORBIDDEN required"
+        cid, pdig, lease_steps_sha, wave_idx, max_waves, issued_at_ms, expires_at_ms = (
+            self._parse_and_validate_lease_fields(
+                lease_dict,
+                ts=ts,
+                require_steps_sha=False,
+                conflict_on_window=False,
             )
-        ttl = expires_at_ms - issued_at_ms
-        if ttl <= 0 or ttl > _MAX_CAMPAIGN_LEASE_TTL_MS:
-            raise ValueError(
-                f"TTL_WINDOW_INVALID: CampaignApprovalLease TTL {ttl}ms outside (0, {_MAX_CAMPAIGN_LEASE_TTL_MS}]ms"
-            )
-        if issued_at_ms > ts + _MAX_FUTURE_SKEW_MS:
-            raise ValueError(
-                "CLOCK_SKEW_EXCEEDED: CampaignApprovalLease issued_at_ms exceeds +30s future clock-skew bound"
-            )
-        if ts > expires_at_ms:
-            raise ValueError("CampaignApprovalLease has expired")
-        if max_waves < 1 or max_waves > 64:
-            raise ValueError(f"max_waves ({max_waves}) out of [1, 64]")
-        if wave_idx < 0 or wave_idx >= max_waves:
-            raise ValueError(f"wave_index {wave_idx} out of [0, {max_waves})")
+        )
 
         dev_key = (device_id or "mobile").strip().lower()
         sess_key = f"{dev_key}:{clean_sid}" if clean_sid else ""
@@ -1461,9 +1484,6 @@ class CampaignLeaseLedger:
 
         key = (dev_key, cid)
         existing = self._entries.get(key)
-        lease_steps_sha = str(lease_dict.get("steps_sha256") or "").strip().lower()
-        if lease_steps_sha and not _HEX64_RE.fullmatch(lease_steps_sha):
-            raise ValueError("STEPS_DIGEST_MISMATCH: campaign_lease steps_sha256 must be 64 lowercase hex chars")
         if existing is None:
             if wave_idx != 0:
                 raise ValueError(f"First wave for campaign '{cid}' must have wave_index=0, got {wave_idx}")
@@ -1489,7 +1509,7 @@ class CampaignLeaseLedger:
                 self._active_session_campaign[sess_key] = cid
             return _snapshot_lease_rec(rec)
 
-        if existing.get("session_key") and sess_key and existing["session_key"] != sess_key:
+        if existing.get("session_key") and sess_key != existing["session_key"]:
             raise CampaignBudgetConflictError(
                 f"APPROVAL_BUDGET_EXCEEDED: campaign '{cid}' is locked to a different session"
             )
@@ -1599,35 +1619,22 @@ class CampaignLeaseLedger:
             if approved_digests is not None:
                 existing["approved_step_digests"] = approved_digests
             return _snapshot_lease_rec(existing)
-        if existing.get("session_key") and sess_key and existing["session_key"] != sess_key:
+        if existing.get("session_key") and sess_key != existing["session_key"]:
             raise CampaignBudgetConflictError(
                 f"APPROVAL_BUDGET_EXCEEDED: campaign '{cid}' is locked to a different session"
             )
         bind_session = not existing.get("session_key") and bool(sess_key)
-        pdig = str(lease_dict.get("plan_digest_sha256") or "").strip().lower()
-        wave_idx = _require_strict_int(lease_dict.get("wave_index", 0), "wave_index")
-        max_waves = _require_strict_int(lease_dict.get("max_waves", 16), "max_waves")
-        raw_issued = lease_dict.get("issued_at_ms")
-        if "issued_at_ms" not in lease_dict or not isinstance(raw_issued, int) or isinstance(raw_issued, bool):
-            raise ValueError("campaign_lease issued_at_ms must be an integer")
-        issued_at_ms = raw_issued
-        expires_at_ms = _require_strict_int(lease_dict.get("expires_at_ms", 0), "expires_at_ms")
-        max_budget = _require_strict_int(lease_dict.get("max_approval_budget", 1), "max_approval_budget")
-        consumed = _require_strict_int(lease_dict.get("approvals_consumed", 1), "approvals_consumed")
-        mid_pol = str(lease_dict.get("mid_run_approval_policy") or "")
-        post_pol = str(lease_dict.get("post_run_approval_policy") or "")
-        if not _HEX64_RE.fullmatch(pdig):
-            raise ValueError("STEPS_DIGEST_MISMATCH: /rpc campaign_lease requires 64-hex plan/steps digests")
-        if max_budget != 1 or consumed != 1 or mid_pol != "FORBIDDEN" or post_pol != "FORBIDDEN":
-            raise CampaignBudgetConflictError("APPROVAL_BUDGET_EXCEEDED: invalid campaign lease budget")
-        ttl = expires_at_ms - issued_at_ms
-        if ttl <= 0 or ttl > _MAX_CAMPAIGN_LEASE_TTL_MS:
-            raise CampaignBudgetConflictError("APPROVAL_BUDGET_EXCEEDED: invalid campaign lease TTL window")
+        _cid, pdig, lease_steps_sha, wave_idx, max_waves, issued_at_ms, expires_at_ms = (
+            self._parse_and_validate_lease_fields(
+                lease_dict,
+                ts=ts,
+                require_steps_sha=True,
+                conflict_on_window=True,
+            )
+        )
         if issued_at_ms != int(existing["issued_at_ms"]):
             raise CampaignBudgetConflictError("APPROVAL_BUDGET_EXCEEDED: issued_at_ms mismatch")
-        if issued_at_ms > ts + _MAX_FUTURE_SKEW_MS:
-            raise CampaignBudgetConflictError("APPROVAL_BUDGET_EXCEEDED: issued_at_ms exceeds future clock-skew bound")
-        if ts > expires_at_ms or expires_at_ms != int(existing["expires_at_ms"]):
+        if expires_at_ms != int(existing["expires_at_ms"]):
             raise CampaignBudgetConflictError("APPROVAL_BUDGET_EXCEEDED: expired or mismatched lease TTL")
         if not _safe_digest_equal(existing["plan_digest_sha256"], pdig):
             raise CampaignBudgetConflictError("APPROVAL_BUDGET_EXCEEDED: plan_digest_sha256 mismatch")
@@ -1680,13 +1687,23 @@ _FALLBACK_MUTATING_OPS: frozenset[str] = frozenset({
 })
 
 
+def _finite_coord_float(val: Any) -> float:
+    if isinstance(val, bool):
+        raise ValueError("bool coordinate forbidden")
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError("non-finite coordinate forbidden")
+    return f
+
+
 def _validate_phase0_step_fallback(step: dict[str, Any], idx: int, *, slot: str | None = None) -> None:
     if not isinstance(step, dict):
         raise Phase0MutationForbiddenError(f"PHASE0_MUTATION_FORBIDDEN: step {idx} must be a JSON object")
-    bad_keys = _FORBIDDEN_PAYLOAD_KEYS.intersection(str(k).strip().lower() for k in step.keys())
-    if bad_keys:
+    _reject_forbidden_step_keys(step, f"Phase 0 step {idx}")
+    nested = _ACTION_CONTAINER_KEYS.intersection(str(k).strip().lower() for k in step.keys())
+    if nested:
         raise Phase0MutationForbiddenError(
-            f"PHASE0_MUTATION_FORBIDDEN: forbidden key(s) in Phase 0 step {idx}: {sorted(bad_keys)}"
+            f"PHASE0_MUTATION_FORBIDDEN: nested action container key(s) in Phase 0 step {idx}: {sorted(nested)}"
         )
     cmd = str(step.get("cmd") or "").strip().lower()
     if not cmd:
@@ -1703,31 +1720,25 @@ def _validate_phase0_step_fallback(step: dict[str, Any], idx: int, *, slot: str 
     if cmd in ("swipe", "ui.swipe", "swipe_scroll"):
         try:
             if all(k in step for k in ("x1", "y1", "x2", "y2")):
-                for ck in ("x1", "y1", "x2", "y2"):
-                    if isinstance(step[ck], bool):
-                        raise ValueError(f"{ck} must not be boolean")
-                dx = float(step["x2"]) - float(step["x1"])
-                dy = float(step["y2"]) - float(step["y1"])
+                dx = _finite_coord_float(step["x2"]) - _finite_coord_float(step["x1"])
+                dy = _finite_coord_float(step["y2"]) - _finite_coord_float(step["y1"])
             elif "dx" in step or "dy" in step:
-                for ck in ("dx", "dy"):
-                    if ck in step and isinstance(step[ck], bool):
-                        raise ValueError(f"{ck} must not be boolean")
-                dx = float(step.get("dx", 0.0))
-                dy = float(step.get("dy", 0.0))
+                dx = _finite_coord_float(step.get("dx", 0.0))
+                dy = _finite_coord_float(step.get("dy", 0.0))
             else:
                 dx = 0.0
                 dy = 0.0
             dur_ms = _require_strict_int(step.get("duration_ms", 0), "duration_ms")
-        except (TypeError, ValueError) as exc:
+            dist = math.hypot(dx, dy)
+        except (TypeError, ValueError, OverflowError) as exc:
             raise Phase0MutationForbiddenError(
                 f"PHASE0_MUTATION_FORBIDDEN: Phase 0 scroll swipe step {idx} has invalid coordinates or duration_ms"
             ) from exc
-        if not (math.isfinite(dx) and math.isfinite(dy)):
+        if not (math.isfinite(dx) and math.isfinite(dy) and math.isfinite(dist)):
             raise Phase0MutationForbiddenError(
                 f"PHASE0_MUTATION_FORBIDDEN: Phase 0 scroll swipe step {idx} has non-finite coordinates"
             )
-        dist = math.hypot(dx, dy)
-        if not math.isfinite(dist) or dist < MIN_SCROLL_SWIPE_DIST_PX or dur_ms < MIN_SCROLL_SWIPE_DURATION_MS:
+        if dist < MIN_SCROLL_SWIPE_DIST_PX or dur_ms < MIN_SCROLL_SWIPE_DURATION_MS:
             raise Phase0MutationForbiddenError(
                 f"PHASE0_MUTATION_FORBIDDEN: swipe step {idx} rejected "
                 f"(dist={dist:.1f}px < {MIN_SCROLL_SWIPE_DIST_PX}, duration_ms={dur_ms} < {MIN_SCROLL_SWIPE_DURATION_MS})"
@@ -1946,6 +1957,46 @@ def _verify_plaintext_rpc_step_digest(
     raise ValueError("STEPS_DIGEST_MISMATCH: /rpc payload does not match campaign_lease.steps_sha256")
 
 
+def _reject_nested_containers_in_doc(doc: dict[str, Any], label: str = "payload") -> None:
+    def _chk(step: Any, s_label: str) -> None:
+        if isinstance(step, dict):
+            nested = _ACTION_CONTAINER_KEYS.intersection(str(k).strip().lower() for k in step.keys())
+            if nested:
+                raise ValueError(
+                    f"PAYLOAD_INVALID: nested action container key(s) forbidden in {s_label}: {sorted(nested)}"
+                )
+
+    def _chk_groups(groups: Any, g_label: str) -> None:
+        if isinstance(groups, list):
+            for g_idx, grp in enumerate(groups):
+                if isinstance(grp, dict):
+                    steps = grp.get("steps")
+                    if isinstance(steps, list):
+                        for s_idx, step in enumerate(steps):
+                            _chk(step, f"{g_label}[{g_idx}].steps[{s_idx}]")
+                    rec_nav = grp.get("recovery_nav")
+                    if isinstance(rec_nav, list):
+                        for r_idx, rstep in enumerate(rec_nav):
+                            _chk(rstep, f"{g_label}[{g_idx}].recovery_nav[{r_idx}]")
+
+    if isinstance(doc.get("steps"), list):
+        for idx, step in enumerate(doc["steps"]):
+            _chk(step, f"{label}.steps[{idx}]")
+    if isinstance(doc.get("item_groups"), list):
+        _chk_groups(doc["item_groups"], f"{label}.item_groups")
+    if isinstance(doc.get("waves"), list):
+        for w_idx, w in enumerate(doc["waves"]):
+            if isinstance(w, dict):
+                if isinstance(w.get("steps"), list):
+                    for s_idx, step in enumerate(w["steps"]):
+                        _chk(step, f"{label}.waves[{w_idx}].steps[{s_idx}]")
+                if isinstance(w.get("scroll_steps"), list):
+                    for s_idx, step in enumerate(w["scroll_steps"]):
+                        _chk(step, f"{label}.waves[{w_idx}].scroll_steps[{s_idx}]")
+                if isinstance(w.get("item_groups"), list):
+                    _chk_groups(w["item_groups"], f"{label}.waves[{w_idx}].item_groups")
+
+
 def _verify_plaintext_lease_digests(
     doc: dict[str, Any],
     lease_obj: dict[str, Any],
@@ -2099,17 +2150,23 @@ def _validate_phase0_relay_payload(payload: dict[str, Any], *, slot: str | None 
             raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: INVESTIGATE cannot attach campaign_lease")
         if "item_groups" in env_v2:
             raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: item_groups[] rejected in INVESTIGATE")
+        if "waves" in env_v2:
+            raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: waves[] rejected in INVESTIGATE")
     if _chaos_crypto is not None:
-        if any(k in payload for k in ("cmd", "steps", "item_groups")):
+        if any(k in payload for k in ("cmd", "steps", "item_groups", "waves")):
             try:
                 _chaos_crypto.validate_phase0_investigate_steps(payload, slot=slot)
             except _chaos_crypto.ReadOnlyViolationError as exc:
                 raise Phase0MutationForbiddenError(str(exc)) from exc
         return
-    if "item_groups" in payload and isinstance(payload["item_groups"], list):
+    if payload.get("item_groups") is not None:
         raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: item_groups[] rejected in INVESTIGATE")
+    if payload.get("waves") is not None:
+        raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: waves[] rejected in INVESTIGATE")
     if env_v2 is not None and not any(k in payload for k in ("cmd", "steps")):
         return
+    if "cmd" in payload and "steps" in payload:
+        raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: cannot mix 'cmd' and 'steps' in INVESTIGATE")
     extracted: list[Any] = []
     if "cmd" in payload:
         extracted.append(payload)
@@ -3339,21 +3396,32 @@ def _prevalidate_item_groups(item_groups: list[Any]) -> None:
     for g_idx, grp in enumerate(item_groups):
         if not isinstance(grp, dict):
             raise Phase0MutationForbiddenError(f"PHASE0_MUTATION_FORBIDDEN: item_groups[{g_idx}] must be an object")
-        for s_idx, step in enumerate(grp.get("steps") or []):
+        _reject_forbidden_step_keys(grp, f"item_groups[{g_idx}]")
+        raw_steps = grp.get("steps")
+        if raw_steps is not None and not isinstance(raw_steps, list):
+            raise Phase0MutationForbiddenError(
+                f"PHASE0_MUTATION_FORBIDDEN: item_groups[{g_idx}].steps must be a JSON array"
+            )
+        for s_idx, step in enumerate(raw_steps or []):
             if not isinstance(step, dict):
                 raise Phase0MutationForbiddenError(
                     f"PHASE0_MUTATION_FORBIDDEN: item_groups[{g_idx}].steps[{s_idx}] must be an object"
                 )
-            bad_keys = _FORBIDDEN_PAYLOAD_KEYS.intersection(str(k).strip().lower() for k in step.keys())
-            if bad_keys:
-                raise Phase0MutationForbiddenError(
-                    f"PHASE0_MUTATION_FORBIDDEN: forbidden key(s) in item_groups[{g_idx}].steps[{s_idx}]: {sorted(bad_keys)}"
-                )
-        for r_idx, r_step in enumerate(grp.get("recovery_nav") or []):
+            _reject_forbidden_step_keys(step, f"item_groups[{g_idx}].steps[{s_idx}]")
+        raw_rec = grp.get("recovery_nav")
+        if raw_rec is not None and not isinstance(raw_rec, list):
+            raise Phase0MutationForbiddenError(
+                f"PHASE0_MUTATION_FORBIDDEN: item_groups[{g_idx}].recovery_nav must be a JSON array"
+            )
+        for r_idx, r_step in enumerate(raw_rec or []):
             if not isinstance(r_step, dict) or _is_mutating_rpc_payload(r_step, slot="mobile"):
                 raise Phase0MutationForbiddenError(
                     f"PHASE0_MUTATION_FORBIDDEN: mutating or non-readonly recovery_nav step {r_idx} in item_groups[{g_idx}]"
                 )
+    try:
+        _reject_nested_containers_in_doc({"item_groups": item_groups}, "item_groups")
+    except ValueError as exc:
+        raise Phase0MutationForbiddenError(f"PHASE0_MUTATION_FORBIDDEN: {exc}") from exc
 
 
 def _extract_observed_from_tree(tree_res: dict[str, Any]) -> dict[str, Any]:
@@ -3741,6 +3809,10 @@ async def _execute_drive_task_payload(
         }
 
     steps = task_doc.get("steps") if isinstance(task_doc.get("steps"), list) else []
+    try:
+        _reject_nested_containers_in_doc(task_doc, "Drive task")
+    except ValueError as exc:
+        return _drive_error_result(task_id, str(exc), error_code="PAYLOAD_INVALID", include_approvals=True)
     for s_idx, s in enumerate(steps):
         if isinstance(s, dict):
             try:
@@ -5389,12 +5461,28 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             else:
                 try:
                     _reject_forbidden_step_keys(payload, "/rpc payload")
+                    bad_rpc_keys = (_ACTION_CONTAINER_KEYS | {"goal"}).intersection(
+                        str(k).strip().lower() for k in payload.keys()
+                    )
+                    if bad_rpc_keys:
+                        raise ValueError(
+                            f"PAYLOAD_INVALID: /rpc does not accept container/goal key(s): {sorted(bad_rpc_keys)}"
+                        )
+                    _reject_nested_containers_in_doc(payload, "/rpc payload")
                 except Phase0MutationForbiddenError as exc:
                     await _send_http_json(
                         writer,
                         403,
                         "Forbidden",
                         {"ok": False, "error_code": "PHASE0_MUTATION_FORBIDDEN", "error": str(exc)},
+                    )
+                    return
+                except ValueError as exc:
+                    await _send_http_json(
+                        writer,
+                        400,
+                        "Bad Request",
+                        {"ok": False, "error_code": "PAYLOAD_INVALID", "error": str(exc)},
                     )
                     return
                 try:
@@ -5662,6 +5750,16 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     400,
                     "Bad Request",
                     {"ok": False, "error": "'steps' must be a JSON array."},
+                )
+                return
+            try:
+                _reject_nested_containers_in_doc(body, "/batch")
+            except ValueError as exc:
+                await _send_http_json(
+                    writer,
+                    400,
+                    "Bad Request",
+                    {"ok": False, "error_code": "PAYLOAD_INVALID", "error": str(exc)},
                 )
                 return
             for s_idx, s in enumerate(steps):
