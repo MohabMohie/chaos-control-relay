@@ -1298,7 +1298,7 @@ class DesktopRoutingAndWsReconnectTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(seen_calls[1][2], 60.0)
                 self.assertEqual(seen_calls[1][3], 60.0)
 
-            for bad_tm in (True, False, None, 0, -100, "bad", 10**400):
+            for bad_tm in (True, False, None, 0, -100, "45000", "bad", 10**400):
                 with self.subTest(bad_timeout_ms=bad_tm):
                     c_bad, _ = await asyncio.to_thread(
                         _http_call,
@@ -1313,6 +1313,21 @@ class DesktopRoutingAndWsReconnectTests(unittest.IsolatedAsyncioTestCase):
                         {"chaos_envelope_v3": _clone(ENV_V3_DESK), "timeout_ms": bad_tm},
                     )
                     self.assertEqual(d_bad["status"], "error")
+
+            for non_finite in (float("nan"), float("inf"), float("-inf")):
+                with self.subTest(non_finite_timeout_ms=non_finite):
+                    with self.assertRaises(ValueError):
+                        relay._parse_blind_batch_timeout_s(
+                            {"chaos_envelope_v3": _clone(ENV_V3_DESK), "timeout_ms": non_finite},
+                            ENV_V3_DESK,
+                        )
+
+            # Envelope-only timeout_ms honored without outer wrapper override.
+            env_only_s = relay._parse_blind_batch_timeout_s(
+                {"chaos_envelope_v3": {**_clone(ENV_V3_DESK), "timeout_ms": 42_000}},
+                {**_clone(ENV_V3_DESK), "timeout_ms": 42_000},
+            )
+            self.assertEqual(env_only_s, 42.0)
 
             # Conflicting outer vs envelope timeout_ms rejected.
             c_conf, _ = await asyncio.to_thread(

@@ -1452,6 +1452,8 @@ class CampaignLeaseLedger:
             raise CampaignBudgetConflictError(
                 "APPROVAL_BUDGET_EXCEEDED: MAX_APPROVALS=1 and mid/post FORBIDDEN required"
             )
+        if "schema_version" in lease_dict and not isinstance(lease_dict["schema_version"], str):
+            raise ValueError("CAMPAIGN_LEASE_INVALID: schema_version must be a string")
         if lease_dict.get("unexpected_policy") != "SKIP_AND_DEFER_TO_END_REPORT":
             raise ValueError("CAMPAIGN_LEASE_INVALID: unexpected_policy must be SKIP_AND_DEFER_TO_END_REPORT")
         if issued_at_ms < 0:
@@ -2287,7 +2289,7 @@ def _parse_blind_batch_timeout_s(
         return min(max_s, max(1.0, float(default_s)))
 
     def _to_timeout_s(raw: Any) -> float:
-        if isinstance(raw, bool):
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
             raise ValueError("Invalid timeout_ms")
         try:
             ms = float(raw)
@@ -2344,12 +2346,14 @@ def _reject_mixed_envelope_fields(outer: dict[str, Any], env_v2: dict[str, Any])
             raise ValueError(
                 f"Envelope wrapper cannot mix plaintext action/forbidden key(s): {sorted(bad_outer)}"
             )
+    inner_norm = {str(k).strip().lower() for k in env_v2.keys()}
+    outer_norm = {str(k).strip().lower() for k in outer.keys()} if outer is not env_v2 else set()
     if not is_chaos_envelope_v3(env_v2):
-        if "campaign_lease" in env_v2 or "phase" in env_v2:
+        if "campaign_lease" in inner_norm or "phase" in inner_norm:
             raise ValueError("ChaosEnvelope v2 cannot carry campaign_lease or phase")
-        if outer is not env_v2 and ("campaign_lease" in outer or "phase" in outer):
+        if outer is not env_v2 and ("campaign_lease" in outer_norm or "phase" in outer_norm):
             raise ValueError("ChaosEnvelope v2 wrapper cannot carry campaign_lease or phase")
-    elif outer is not env_v2 and "campaign_lease" in outer:
+    elif outer is not env_v2 and "campaign_lease" in outer_norm:
         raise ValueError("ChaosEnvelope v3 wrapper cannot carry unsigned outer campaign_lease")
 
 
@@ -2880,7 +2884,7 @@ async def send_slot_action(
     if "timeout_ms" in payload and not isinstance(payload["timeout_ms"], bool):
         try:
             raw_timeout_s = float(payload["timeout_ms"]) / 1000.0
-            if math.isfinite(raw_timeout_s):
+            if math.isfinite(raw_timeout_s) and raw_timeout_s > 0:
                 eff_timeout = min(max_timeout_s, max(1.0, raw_timeout_s))
         except (TypeError, ValueError, OverflowError):
             pass
@@ -4194,7 +4198,7 @@ async def _execute_drive_task_payload(
             _verify_plaintext_lease_digests(task_doc, lease_doc)
             if goal and not steps:
                 _verify_goal_lease_binding(goal, lease_doc)
-                goal_preauth = task_phase != "INVESTIGATE"
+                goal_preauth = task_phase in ("", "EXECUTE_SILENTLY")
             elif goal and task_phase != "INVESTIGATE":
                 goal_preauth = False
             state.campaign_ledger.register_or_verify_wave(
@@ -6564,8 +6568,10 @@ async def serve(
         watchdog_task.cancel()
         worker_task.cancel()
         await asyncio.gather(watchdog_task, worker_task, return_exceptions=True)
-        await _shutdown_relay_state(state)
-        await server.wait_closed()
+        try:
+            await _shutdown_relay_state(state)
+        finally:
+            await server.wait_closed()
 
 
 def main() -> None:

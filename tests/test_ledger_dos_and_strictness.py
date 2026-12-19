@@ -909,7 +909,11 @@ class LedgerDosAndStrictnessTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             relay._reject_mixed_envelope_fields({"chaos_envelope_v2": copy.deepcopy(ENV_V2), "phase": "INVESTIGATE"}, ENV_V2)
         with self.assertRaises(ValueError):
+            relay._reject_mixed_envelope_fields({"chaos_envelope_v2": copy.deepcopy(ENV_V2), " Phase ": "INVESTIGATE"}, ENV_V2)
+        with self.assertRaises(ValueError):
             relay._reject_mixed_envelope_fields({"chaos_envelope_v3": copy.deepcopy(ENV_V3), "campaign_lease": {}}, ENV_V3)
+        with self.assertRaises(ValueError):
+            relay._reject_mixed_envelope_fields({"chaos_envelope_v3": copy.deepcopy(ENV_V3), " Campaign_Lease ": {}}, ENV_V3)
         with self.assertRaises(ValueError):
             relay._resolve_envelope_session_id({"session_id": "outer-s"}, {"v": 3})
         with self.assertRaises(relay.Phase0MutationForbiddenError):

@@ -1283,6 +1283,8 @@ class HttpRedirectHardeningTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ledger.register_or_verify_wave({**_clone(base_lease), "unexpected_policy": "ABORT"}, now_ms=NOW_MS)
         with self.assertRaises(ValueError):
+            ledger.register_or_verify_wave({**_clone(base_lease), "schema_version": 123}, now_ms=NOW_MS)
+        with self.assertRaises(ValueError):
             ledger.register_or_verify_wave({**_clone(base_lease), "issued_at_ms": -1}, now_ms=NOW_MS)
         ledger.register_or_verify_wave(_clone(base_lease), now_ms=NOW_MS, source="batch")
         with self.assertRaises(relay.CampaignBudgetConflictError):
