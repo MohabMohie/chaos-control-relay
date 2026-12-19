@@ -861,6 +861,35 @@ class LedgerDosAndStrictnessTests(unittest.IsolatedAsyncioTestCase):
             ledger.verify_active_step_lease(bad_ttl_existing, device_id="mobile", session_id="sess-1", now_ms=ts)
         self.assertIn("APPROVAL_BUDGET_EXCEEDED:", str(ttl_ctx.exception))
 
+    async def test_r5_non_canonical_container_keys_rejected_on_batch_and_drive(self) -> None:
+        cases = (
+            ("batch_item_groups_ws", {" Item_Groups ": []}),
+            ("batch_steps_upper_bad", {"steps": [{"cmd": "ping"}], "STEPS": "bad"}),
+            ("batch_missing_steps", {}),
+        )
+        for label, body in cases:
+            with self.subTest(case=label):
+                code, resp = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}/batch", body)
+                self.assertEqual(code, 400)
+                self.assertEqual(resp.get("error_code"), "PAYLOAD_INVALID")
+
+        _r_mob, w_mob = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=b"r5-drv-key-00001")
+        try:
+            await _wait_until(self.state.is_mobile_online)
+            for label, doc in (
+                ("drive_item_groups_ws", {" Item_Groups ": []}),
+                ("drive_steps_case", {" Steps ": [{"cmd": "ping"}]}),
+                ("drive_steps_dup_bad", {"steps": [{"cmd": "ping"}], "STEPS": "bad"}),
+            ):
+                with self.subTest(case=label):
+                    res = await relay._execute_drive_task_payload(self.state, f"r5-{label}", doc)
+                    self.assertEqual(res.get("status"), "error")
+                    self.assertEqual(res.get("error_code"), "PAYLOAD_INVALID")
+        finally:
+            w_mob.close()
+            await w_mob.wait_closed()
+            await _wait_until(lambda: not self.state.is_mobile_online())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1213,6 +1213,105 @@ class AsyncIoAndPerfTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(">=32 characters", str(ctx.exception))
         self.assertNotIn("hex chars", str(ctx.exception))
 
+    async def test_ws_auth_cancelled_mid_flush_reconciles_disk(self) -> None:
+        self.state.devices["mobile"]["disconnected_by_user"] = True
+        self.state.devices["mobile"]["device_id"] = "old-mob"
+        orig_flush = self.state._flush_devices_state_bytes_async
+        hook_hit = False
+
+        async def _cancel_after_write(seq: int, raw: bytes) -> None:
+            nonlocal hook_hit
+            await orig_flush(seq, raw)
+            if not hook_hit:
+                hook_hit = True
+                raise asyncio.CancelledError()
+
+        reader, writer, nonce = await _ws_open_challenge(
+            "127.0.0.1", self.port, query="?slot=mobile&reconnect=1", key_bytes=b"r5-cancel-rec-01"
+        )
+        try:
+            sig = hmac.new(TEST_SECRET.encode("utf-8"), nonce.encode("utf-8"), hashlib.sha256).hexdigest()
+            with mock.patch.object(self.state, "_flush_devices_state_bytes_async", side_effect=_cancel_after_write):
+                writer.write(
+                    _ws_client_frame(
+                        0x1,
+                        json.dumps(
+                            {
+                                "type": "auth",
+                                "hmac": sig,
+                                "slot": "mobile",
+                                "device_id": "cancelled-mob",
+                                "reconnect": True,
+                            }
+                        ).encode("utf-8"),
+                    )
+                )
+                await writer.drain()
+                eof_data = await asyncio.wait_for(reader.read(), timeout=2.0)
+                self.assertEqual(eof_data, b"")
+            await _wait_until(
+                lambda: self.state_file.is_file()
+                and json.loads(self.state_file.read_text(encoding="utf-8"))["devices"]["mobile"]["device_id"]
+                == "old-mob"
+            )
+            saved = json.loads(self.state_file.read_text(encoding="utf-8"))["devices"]["mobile"]
+            self.assertIs(saved["disconnected_by_user"], True)
+            self.assertEqual(saved["device_id"], "old-mob")
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async def test_reserved_ws_cap_accounts_for_promoted_ws_overflow(self) -> None:
+        saved_max = self.state._max_connections
+        self.state._max_connections = 8  # reserved_cap=2, general_cap=6
+        held: list[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = []
+        w_prom: asyncio.StreamWriter | None = None
+        try:
+            for _ in range(6):
+                held.append(await asyncio.open_connection("127.0.0.1", self.port))
+            await _wait_until(lambda: self.state._active_general_connections == 6)
+
+            # Authenticate 1 WS through reserved lane -> general_overflow=1 -> reserved_ws_cap=0
+            _r_prom, w_prom = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=b"r5-prom-overfl01")
+            await _wait_until(
+                lambda: self.state._active_authed_ws == 1
+                and self.state._active_reserved_preauth_ws == 0
+                and self.state._active_connections == 7
+            )
+
+            r_extra, w_extra = await asyncio.open_connection("127.0.0.1", self.port)
+            try:
+                w_extra.write(
+                    b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                    b"Sec-WebSocket-Key: cjUtcHJvbS1leHRyYS13MQ==\r\n\r\n"
+                )
+                await w_extra.drain()
+                raw_extra = await asyncio.wait_for(r_extra.read(), timeout=2.0)
+                self.assertTrue(raw_extra.startswith(b"HTTP/1.1 503"), f"got {raw_extra[:64]!r}")
+            finally:
+                w_extra.close()
+                await w_extra.wait_closed()
+            await _wait_until(lambda: self.state._active_connections == 7)
+
+            # Final reserved slot stays free for /healthz.
+            raw_hz = await _raw_http_send("127.0.0.1", self.port, b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            self.assertTrue(raw_hz.startswith(b"HTTP/1.1 200"), f"got {raw_hz[:64]!r}")
+        finally:
+            if w_prom is not None:
+                w_prom.close()
+                await w_prom.wait_closed()
+            for _r, w in held:
+                w.close()
+            for _r, w in held:
+                await w.wait_closed()
+            self.state._max_connections = saved_max
+        await _wait_until(
+            lambda: self.state._active_connections == 0
+            and self.state._active_general_connections == 0
+            and self.state._active_authed_ws == 0
+            and self.state._active_reserved_preauth_ws == 0
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

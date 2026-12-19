@@ -1408,7 +1408,6 @@ class CampaignLeaseLedger:
         ts: int,
         require_steps_sha: bool,
         conflict_on_window: bool,
-        validate_steps_sha: bool = True,
     ) -> tuple[str, str, str, int, int, int, int]:
         cid = str(lease_dict.get("campaign_id") or "").strip()
         pdig = str(lease_dict.get("plan_digest_sha256") or "").strip().lower()
@@ -1431,12 +1430,6 @@ class CampaignLeaseLedger:
             raise ValueError("campaign_lease missing valid campaign_id (<=128 chars) or 64-hex plan_digest_sha256")
         if not cid or len(cid) > 128:
             raise ValueError("campaign_lease missing valid campaign_id (<=128 chars) or 64-hex plan_digest_sha256")
-        if validate_steps_sha:
-            if require_steps_sha:
-                if not _HEX64_RE.fullmatch(lease_steps_sha):
-                    raise ValueError("STEPS_DIGEST_MISMATCH: /rpc campaign_lease requires 64-hex steps_sha256")
-            elif lease_steps_sha and not _HEX64_RE.fullmatch(lease_steps_sha):
-                raise ValueError("STEPS_DIGEST_MISMATCH: campaign_lease steps_sha256 must be 64 lowercase hex chars")
         if max_budget != 1 or consumed != 1 or mid_pol != "FORBIDDEN" or post_pol != "FORBIDDEN":
             raise CampaignBudgetConflictError(
                 "APPROVAL_BUDGET_EXCEEDED: MAX_APPROVALS=1 and mid/post FORBIDDEN required"
@@ -1484,7 +1477,6 @@ class CampaignLeaseLedger:
                 ts=ts,
                 require_steps_sha=False,
                 conflict_on_window=False,
-                validate_steps_sha=False,
             )
         )
 
@@ -1647,7 +1639,6 @@ class CampaignLeaseLedger:
                 ts=ts,
                 require_steps_sha=True,
                 conflict_on_window=True,
-                validate_steps_sha=False,
             )
         )
         if issued_at_ms != int(existing["issued_at_ms"]):
@@ -1973,6 +1964,22 @@ def _verify_plaintext_rpc_step_digest(
         if step_sha in approved_digests:
             return
     raise ValueError("STEPS_DIGEST_MISMATCH: /rpc payload does not match campaign_lease.steps_sha256")
+
+
+def _validate_plaintext_container_keys(doc: dict[str, Any], label: str, *, require_list_steps: bool = False) -> None:
+    for k, v in doc.items():
+        ks = str(k)
+        kn = ks.strip().lower()
+        if kn not in _ACTION_CONTAINER_KEYS:
+            continue
+        if kn == "waves":
+            raise ValueError(f"PAYLOAD_INVALID: Unsupported 'waves' container on {label}.")
+        if ks != kn:
+            raise ValueError(f"PAYLOAD_INVALID: Non-canonical container key {ks!r} on {label}.")
+        if kn == "item_groups" and not isinstance(v, list):
+            raise ValueError("PAYLOAD_INVALID: 'item_groups' must be a JSON array.")
+        if kn == "steps" and require_list_steps and not isinstance(v, list):
+            raise ValueError("PAYLOAD_INVALID: 'steps' must be a JSON array.")
 
 
 def _reject_nested_containers_in_doc(doc: dict[str, Any], label: str = "payload") -> None:
@@ -3811,29 +3818,8 @@ async def _execute_drive_task_payload(
     except ValueError as exc:
         return _drive_error_result(task_id, str(exc), include_approvals=True)
 
-    doc_norm_keys = {str(k).strip().lower() for k in task_doc.keys()}
-    if "waves" in doc_norm_keys:
-        return _drive_error_result(
-            task_id,
-            "PAYLOAD_INVALID: Unsupported 'waves' container on Drive task.",
-            error_code="PAYLOAD_INVALID",
-            include_approvals=True,
-        )
-    if any(str(k).strip().lower() == "item_groups" and not isinstance(v, list) for k, v in task_doc.items()):
-        return _drive_error_result(
-            task_id,
-            "PAYLOAD_INVALID: 'item_groups' must be a JSON array.",
-            error_code="PAYLOAD_INVALID",
-            include_approvals=True,
-        )
-    if any(str(k).strip().lower() == "steps" and not isinstance(v, list) for k, v in task_doc.items()):
-        return _drive_error_result(
-            task_id,
-            "PAYLOAD_INVALID: 'steps' must be a JSON array.",
-            error_code="PAYLOAD_INVALID",
-            include_approvals=True,
-        )
     try:
+        _validate_plaintext_container_keys(task_doc, "Drive task", require_list_steps=True)
         _reject_nested_containers_in_doc(task_doc, "Drive task")
     except ValueError as exc:
         return _drive_error_result(task_id, str(exc), error_code="PAYLOAD_INVALID", include_approvals=True)
@@ -4374,6 +4360,8 @@ async def _handle_ws(
         json.dumps({"type": "challenge", "nonce": nonce}).encode("utf-8"),
     )
     authed = False
+    auth_committed = False
+    pending_save: tuple[int, bytes] | None = None
     preauth_pings = 0
     preauth_pongs = 0
     auth_deadline = time.monotonic() + auth_timeout_s
@@ -4698,14 +4686,13 @@ async def _handle_ws(
                                 ):
                                     needs_resave = True
                         authed = True
+                        auth_committed = True
                         writer_lock = state._writer_locks.get(writer)
                         if writer_lock is None:
                             writer_lock = asyncio.Lock()
                             state._writer_locks[writer] = writer_lock
                         await writer_lock.acquire()
                 if suppressed:
-                    if pending_save is not None:
-                        _track_bg_task(state, asyncio.create_task(state.save_devices_state_async()))
                     raise ConnectionError("WebSocket writer no longer active")
                 if on_authed is not None:
                     on_authed()
@@ -4789,6 +4776,8 @@ async def _handle_ws(
     except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError, ValueError):
         pass
     finally:
+        if pending_save is not None and not auth_committed:
+            _track_bg_task(state, asyncio.create_task(state.save_devices_state_async()))
         if state.phone_writer is writer:
             state.phone_writer = None
             state.phone_meta = None
@@ -5327,7 +5316,8 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             except ValueError:
                 key_ok = False
             if in_reserved_lane:
-                reserved_ws_cap = max(1, reserved_cap // 2)
+                general_overflow = max(0, state._active_general_connections - general_cap)
+                reserved_ws_cap = max(1, reserved_cap // 2) - general_overflow
                 if method != "GET" or not key_ok or state._active_reserved_preauth_ws >= reserved_ws_cap:
                     await _send_http_json(
                         writer,
@@ -5786,23 +5776,8 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 )
                 return
 
-            if any(str(k).strip().lower() == "waves" for k in body.keys()):
-                await _send_http_json(
-                    writer,
-                    400,
-                    "Bad Request",
-                    {"ok": False, "error_code": "PAYLOAD_INVALID", "error": "Unsupported 'waves' container on /batch."},
-                )
-                return
-            if any(str(k).strip().lower() == "item_groups" and not isinstance(v, list) for k, v in body.items()):
-                await _send_http_json(
-                    writer,
-                    400,
-                    "Bad Request",
-                    {"ok": False, "error_code": "PAYLOAD_INVALID", "error": "'item_groups' must be a JSON array."},
-                )
-                return
             try:
+                _validate_plaintext_container_keys(body, "/batch")
                 _reject_nested_containers_in_doc(body, "/batch")
             except ValueError as exc:
                 await _send_http_json(
@@ -5891,7 +5866,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     writer,
                     400,
                     "Bad Request",
-                    {"ok": False, "error": "'steps' must be a JSON array."},
+                    {"ok": False, "error_code": "PAYLOAD_INVALID", "error": "'steps' must be a JSON array."},
                 )
                 return
             for s_idx, s in enumerate(steps):

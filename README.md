@@ -59,6 +59,6 @@ Zero-dependency Python 3.11+ `asyncio` WebSocket & HTTPS relay for **ChaosContro
 
 ```bash
 python3 scripts/check_relay_parity.py
-python3 scripts/check_relay_parity.py --upstream <path>
+python3 scripts/check_relay_parity.py --upstream <path> --all-symbols
 python3 -m unittest discover -s tests -v
 ```
