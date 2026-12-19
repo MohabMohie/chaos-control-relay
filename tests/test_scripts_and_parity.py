@@ -274,7 +274,24 @@ class RelayParityScriptTests(unittest.TestCase):
             rc = parity_main(["--relay", str(REPO_RELAY), "--upstream", str(upstream), "--all-symbols", "--json"])
         self.assertEqual(rc, 1)
         parsed = json.loads(out.getvalue())
+        self.assertFalse(parsed["ok"])
         self.assertEqual(parsed["status"], "drift")
+        self.assertTrue(any("extra_public_helper" in item for item in parsed["drift"]))
+        self.assertFalse(any("_ignored_private" in item for item in parsed["drift"]))
+
+        # REQUIRED_SYMBOLS deltas are not double-reported under non-private symbols.
+        no_req = self.repo_text.replace("class CampaignLeaseLedger:", "class _RemovedLedger:", 1)
+        req_up = self._write_py("upstream_no_req.py", no_req)
+        req_report = check_parity(REPO_RELAY, req_up, all_symbols=True)
+        self.assertTrue(any("extra shared symbols" in item and "CampaignLeaseLedger" in item for item in req_report["drift"]))
+        self.assertFalse(any("extra non-private symbols" in item and "CampaignLeaseLedger" in item for item in req_report["drift"]))
+
+        # --all-symbols without --upstream fails fast (exit code 2).
+        err_no_up = io.StringIO()
+        with contextlib.redirect_stderr(err_no_up):
+            with self.assertRaises(SystemExit) as ctx:
+                parity_main(["--relay", str(REPO_RELAY), "--all-symbols"])
+        self.assertEqual(ctx.exception.code, 2)
 
     def test_missing_paths_return_exit_code_2(self) -> None:
         missing = self.tmp / "does_not_exist.py"
@@ -560,32 +577,32 @@ class RelaySweepAndDedupTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.state._drive_sync_task)
 
     async def test_devices_rename_aborts_broadcast_on_concurrent_rename(self) -> None:
-        r_mob, w_mob = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=b"r4-ren-mob-k0001")
-        r_desk, w_desk, desk_nonce = await _ws_open_challenge(
-            "127.0.0.1", self.port, query="?slot=desktop&nickname=rog", key_bytes=b"r4-ren-desk-k001"
-        )
+        for k in ("GDRIVE_CLIENT_ID", "GDRIVE_CLIENT_SECRET", "GDRIVE_REFRESH_TOKEN", "GDRIVE_RESULTS_FOLDER_ID"):
+            os.environ.pop(k, None)
+        w_mob: asyncio.StreamWriter | None = None
+        w_desk: asyncio.StreamWriter | None = None
         try:
-            desk_sig = hmac.new(TEST_SECRET.encode("utf-8"), desk_nonce.encode("utf-8"), hashlib.sha256).hexdigest()
-            w_desk.write(
-                _ws_client_frame(
-                    0x1,
-                    json.dumps({"type": "auth", "hmac": desk_sig, "slot": "desktop", "nickname": "rog"}).encode("utf-8"),
-                )
+            _r_mob, w_mob = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=b"r4-ren-mob-k0001")
+            _r_desk, w_desk = await _open_authed_ws(
+                "127.0.0.1", self.port, TEST_SECRET, slot="desktop", nickname="rog", key_bytes=b"r4-ren-desk-k001"
             )
-            await w_desk.drain()
-            _, op_d, raw_d = await asyncio.wait_for(relay._ws_read_frame(r_desk), timeout=2.0)
-            self.assertEqual(op_d, 0x1)
-            self.assertEqual(json.loads(raw_d.decode("utf-8")).get("type"), "authed")
             await _wait_until(lambda: self.state.is_mobile_online() and self.state.is_desktop_ws_online())
-            sent_targets: list[tuple[bool, str]] = []
+            sent_targets: list[tuple[bool, int, str, str, str]] = []
             orig_send = relay._send_ws_frame_locked
 
             async def _spy_send(st: relay.RelayState, target_w: asyncio.StreamWriter, op: int, payload: bytes, **kw: Any) -> None:
                 msg = json.loads(payload.decode("utf-8"))
-                sent_targets.append((target_w is st.phone_writer, str(msg.get("nickname", ""))))
+                sent_targets.append(
+                    (
+                        target_w is st.phone_writer,
+                        op,
+                        str(msg.get("event", "")),
+                        str(msg.get("slot", "")),
+                        str(msg.get("nickname", "")),
+                    )
+                )
                 await orig_send(st, target_w, op, payload, **kw)
                 if len(sent_targets) == 1:
-                    # Simulate concurrent rename arriving between mobile and desktop broadcasts.
                     st.devices["mobile"]["nickname"] = "s25-newer"
 
             resp_writer = _DummyWriter()
@@ -595,16 +612,18 @@ class RelaySweepAndDedupTests(unittest.IsolatedAsyncioTestCase):
                     {"slot": "mobile", "new_nickname": "s25-first"},
                     resp_writer,  # type: ignore[arg-type]
                 )
-            self.assertEqual(sent_targets, [(True, "s25-first")])
+            self.assertEqual(sent_targets, [(True, 0x1, "device_renamed", "mobile", "s25-first")])
             raw_resp = b"".join(resp_writer.writes)
             self.assertTrue(raw_resp.startswith(b"HTTP/1.1 200"))
             body = json.loads(raw_resp.split(b"\r\n\r\n", 1)[1].decode("utf-8"))
             self.assertEqual(body.get("nickname"), "s25-newer")
         finally:
-            w_mob.close()
-            w_desk.close()
-            await w_mob.wait_closed()
-            await w_desk.wait_closed()
+            for ws_w in (w_mob, w_desk):
+                if ws_w is not None:
+                    ws_w.close()
+            for ws_w in (w_mob, w_desk):
+                if ws_w is not None:
+                    await ws_w.wait_closed()
 
 
 if __name__ == "__main__":

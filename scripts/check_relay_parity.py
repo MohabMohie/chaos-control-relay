@@ -250,8 +250,12 @@ def check_parity(
             drift.append(f"extra shared routes vs upstream: {', '.join(extra_shared_routes)}")
 
         if all_symbols:
-            relay_non_private = {sym for sym in relay_symbols if not sym.startswith("_")}
-            upstream_non_private = {sym for sym in upstream_symbols if not sym.startswith("_")}
+            relay_non_private = {
+                sym for sym in relay_symbols if not sym.startswith("_") and sym not in required_symbol_set
+            }
+            upstream_non_private = {
+                sym for sym in upstream_symbols if not sym.startswith("_") and sym not in required_symbol_set
+            }
             missing_non_private = sorted(upstream_non_private - relay_non_private)
             extra_non_private = sorted(relay_non_private - upstream_non_private)
             if missing_non_private:
@@ -296,6 +300,8 @@ def main(argv: list[str] | None = None) -> int:
 
     relay_path = args.relay.expanduser()
     upstream_path = args.upstream.expanduser() if args.upstream is not None else None
+    if args.all_symbols and upstream_path is None:
+        ap.error("--all-symbols requires --upstream")
 
     try:
         result = check_parity(relay_path, upstream_path=upstream_path, all_symbols=args.all_symbols)
