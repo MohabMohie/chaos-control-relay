@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import json
 import re
 import sys
@@ -189,11 +190,21 @@ def analyze_relay(path: Path) -> dict[str, Any]:
     }
 
 
+def _compute_symbol_digests(tree: ast.Module) -> dict[str, str]:
+    digests: dict[str, str] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            dumped = ast.dump(stmt, include_attributes=False).encode("utf-8")
+            digests[stmt.name] = hashlib.sha256(dumped).hexdigest()
+    return digests
+
+
 def check_parity(
     relay_path: Path,
     upstream_path: Path | None = None,
     *,
     all_symbols: bool = False,
+    include_private: bool = False,
 ) -> dict[str, Any]:
     relay = analyze_relay(relay_path)
     relay_symbols = set(relay["functions"]) | set(relay["classes"])
@@ -263,6 +274,24 @@ def check_parity(
             if extra_non_private:
                 drift.append(f"extra non-private symbols vs upstream: {', '.join(extra_non_private)}")
 
+        if include_private:
+            relay_private = {sym for sym in relay_symbols if sym.startswith("_")}
+            upstream_private = {sym for sym in upstream_symbols if sym.startswith("_")}
+            missing_private = sorted(upstream_private - relay_private)
+            extra_private = sorted(relay_private - upstream_private)
+            if missing_private:
+                drift.append(f"missing private symbols vs upstream: {', '.join(missing_private)}")
+            if extra_private:
+                drift.append(f"extra private symbols vs upstream: {', '.join(extra_private)}")
+            relay_digests = _compute_symbol_digests(ast.parse(relay_path.read_text(encoding="utf-8"), filename=str(relay_path)))
+            upstream_digests = _compute_symbol_digests(
+                ast.parse(upstream_path.read_text(encoding="utf-8"), filename=str(upstream_path))
+            )
+            shared_names = sorted(set(relay_digests) & set(upstream_digests))
+            changed_bodies = [name for name in shared_names if relay_digests[name] != upstream_digests[name]]
+            if changed_bodies:
+                drift.append(f"modified symbol definitions vs upstream: {', '.join(changed_bodies)}")
+
     if errors:
         status = "standalone_fail"
         ok = False
@@ -295,16 +324,26 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="With --upstream, also report deltas across all non-private top-level symbols",
     )
+    ap.add_argument(
+        "--include-private",
+        action="store_true",
+        help="With --upstream, also report private (_-prefixed) symbol deltas and normalized AST definition drift",
+    )
     ap.add_argument("--json", action="store_true", help="Emit JSON output")
     args = ap.parse_args(argv)
 
     relay_path = args.relay.expanduser()
     upstream_path = args.upstream.expanduser() if args.upstream is not None else None
-    if args.all_symbols and upstream_path is None:
-        ap.error("--all-symbols requires --upstream")
+    if (args.all_symbols or args.include_private) and upstream_path is None:
+        ap.error("--all-symbols and --include-private require --upstream")
 
     try:
-        result = check_parity(relay_path, upstream_path=upstream_path, all_symbols=args.all_symbols)
+        result = check_parity(
+            relay_path,
+            upstream_path=upstream_path,
+            all_symbols=args.all_symbols,
+            include_private=args.include_private,
+        )
     except (OSError, UnicodeDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2

@@ -385,6 +385,9 @@ class LedgerDosAndStrictnessTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(c_np, 403)
                 self.assertEqual(b_np.get("error_code"), "PHASE0_MUTATION_FORBIDDEN")
             inv_lease = _make_test_campaign_lease("np-inv", [{"cmd": "ping"}], now_ms=self.fake_now_ms)
+            inv_env_v3 = copy.deepcopy(ENV_V3)
+            inv_env_v3.pop("phase", None)
+            inv_env_v3["campaign_lease"] = inv_lease
             with mock.patch.object(
                 relay,
                 "verify_blind_envelope_at_edge",
@@ -395,10 +398,17 @@ class LedgerDosAndStrictnessTests(unittest.IsolatedAsyncioTestCase):
                         _http_call,
                         "POST",
                         f"{self.base_url}{path}",
-                        {"chaos_envelope_v2": copy.deepcopy(ENV_V2), "campaign_lease": inv_lease},
+                        {"chaos_envelope_v3": inv_env_v3},
                     )
                     self.assertEqual(c_np2, 403)
                     self.assertEqual(b_np2.get("error_code"), "PHASE0_MUTATION_FORBIDDEN")
+                    c_v2_mix, _ = await asyncio.to_thread(
+                        _http_call,
+                        "POST",
+                        f"{self.base_url}{path}",
+                        {"chaos_envelope_v2": copy.deepcopy(ENV_V2), "campaign_lease": inv_lease},
+                    )
+                    self.assertEqual(c_v2_mix, 403)
 
         # 4. /campaign/register-lease rejects explicit device_id: null with 400
         reg_lease = _make_test_campaign_lease("null-dev", [{"cmd": "ping"}], now_ms=self.fake_now_ms)
@@ -891,6 +901,83 @@ class LedgerDosAndStrictnessTests(unittest.IsolatedAsyncioTestCase):
             w_mob.close()
             await w_mob.wait_closed()
             await _wait_until(lambda: not self.state.is_mobile_online())
+
+    async def test_issue_19_envelope_mixing_allowlist_and_lifecycle_guards(self) -> None:
+        # _DIRECT_ENVELOPE_DISALLOWED_KEYS rejects goal; recursive forbidden keys caught; unsigned outer session_id rejected.
+        with self.assertRaises(ValueError):
+            relay._reject_mixed_envelope_fields({"chaos_envelope_v3": copy.deepcopy(ENV_V3), "goal": "hack"}, ENV_V3)
+        with self.assertRaises(ValueError):
+            relay._reject_mixed_envelope_fields({"chaos_envelope_v2": copy.deepcopy(ENV_V2), "phase": "INVESTIGATE"}, ENV_V2)
+        with self.assertRaises(ValueError):
+            relay._reject_mixed_envelope_fields({"chaos_envelope_v3": copy.deepcopy(ENV_V3), "campaign_lease": {}}, ENV_V3)
+        with self.assertRaises(ValueError):
+            relay._resolve_envelope_session_id({"session_id": "outer-s"}, {"v": 3})
+        with self.assertRaises(relay.Phase0MutationForbiddenError):
+            relay._reject_forbidden_step_keys({"nested": [{"args": {"shell": "id"}}]}, "test")
+
+        # Recursive forbidden keys rejected on /batch and /goal.
+        for path, body in (
+            ("/batch", {"steps": [{"cmd": "ping"}], "meta": {"exec": "id"}}),
+            ("/goal", {"goal": "read", "meta": [{"bash": "id"}]}),
+        ):
+            with self.subTest(path=path):
+                code, resp = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}{path}", body)
+                self.assertEqual(code, 403)
+                self.assertEqual(resp.get("error_code"), "PHASE0_MUTATION_FORBIDDEN")
+
+        # Plaintext command allowlist enforced on /rpc, /batch, and Drive; unleased Drive goal rejected.
+        for label, path, body, expected_code in (
+            ("rpc_unknown", "/rpc", {"cmd": "rm_rf"}, "CWE78_CMD_REJECTED"),
+            ("rpc_desktop", "/rpc", {"cmd": "desktop.window_list"}, "SLOT_CMD_FORBIDDEN"),
+            ("batch_unknown", "/batch", {"steps": [{"cmd": "rm_rf"}]}, "CWE78_CMD_REJECTED"),
+            ("batch_desktop", "/batch", {"steps": [{"cmd": "desktop.window_list"}]}, "SLOT_CMD_FORBIDDEN"),
+            ("batch_empty", "/batch", {"steps": []}, "CWE78_CMD_REJECTED"),
+        ):
+            with self.subTest(case=label):
+                code, resp = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}{path}", body)
+                self.assertEqual(code, 403)
+                self.assertEqual(resp.get("error_code"), expected_code)
+
+        with mock.patch.object(self.state, "is_mobile_online", return_value=True):
+            d_bad = await relay._execute_drive_task_payload(self.state, "d19-bad", {"steps": [{"cmd": "rm_rf"}]})
+            self.assertEqual(d_bad["error_code"], "CWE78_CMD_REJECTED")
+            d_empty = await relay._execute_drive_task_payload(self.state, "d19-empty", {"steps": []})
+            self.assertEqual(d_empty["error_code"], "CWE78_CMD_REJECTED")
+            d_goal = await relay._execute_drive_task_payload(self.state, "d19-goal", {"goal": "tap button"})
+            self.assertEqual(d_goal["error_code"], "UNLEASED_MUTATION_FORBIDDEN")
+
+        # /goal rejects batch_preauthorized when req_phase == REPORT_ALL.
+        goal_lease = _make_test_campaign_lease("g19-preauth", [{"cmd": "goal", "goal": "inspect"}], now_ms=self.fake_now_ms)
+        captured_preauth: list[bool] = []
+
+        async def _fake_goal(_st: Any, **_kw: Any) -> dict[str, Any]:
+            captured_preauth.append(bool(_kw.get("batch_preauthorized")))
+            return {"ok": True, "summary": "done", "steps_executed": 0, "history": []}
+
+        with (
+            mock.patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=False),
+            mock.patch.object(self.state, "is_mobile_online", return_value=True),
+            mock.patch.object(relay, "run_goal_loop", side_effect=_fake_goal),
+        ):
+            cg, _ = await asyncio.to_thread(
+                _http_call,
+                "POST",
+                f"{self.base_url}/goal",
+                {"goal": "inspect", "phase": "REPORT_ALL", "campaign_lease": goal_lease},
+            )
+            self.assertEqual(cg, 200)
+        self.assertEqual(captured_preauth, [False])
+
+        # _unmask_ws_payload rejects bool chunk_size; _send_ws_frames_locked fast-fails closing writer.
+        with self.assertRaises(ValueError):
+            relay._unmask_ws_payload(b"abcd", b"1234", chunk_size=True)  # type: ignore[arg-type]
+
+        class _ClosingWriter:
+            def is_closing(self) -> bool:
+                return True
+
+        with self.assertRaises(ConnectionError):
+            await relay._send_ws_frames_locked(self.state, _ClosingWriter(), [(1, b"x")])  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

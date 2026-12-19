@@ -293,6 +293,29 @@ class RelayParityScriptTests(unittest.TestCase):
                 parity_main(["--relay", str(REPO_RELAY), "--all-symbols"])
         self.assertEqual(ctx.exception.code, 2)
 
+    def test_include_private_reports_private_and_ast_body_drift(self) -> None:
+        private_added = self.repo_text + "\n\ndef _secret_guard_extra() -> int:\n    return 1\n"
+        up_priv = self._write_py("upstream_priv.py", private_added)
+        self.assertTrue(check_parity(REPO_RELAY, up_priv, all_symbols=True)["ok"])
+        priv_report = check_parity(REPO_RELAY, up_priv, include_private=True)
+        self.assertFalse(priv_report["ok"])
+        self.assertEqual(priv_report["status"], "drift")
+        self.assertTrue(any("_secret_guard_extra" in item for item in priv_report["drift"]))
+
+        body_changed = self.repo_text.replace("def _safe_digest_equal(a: Any, b: Any) -> bool:", "def _safe_digest_equal(a: Any, b: Any) -> bool:\n    # changed\n    if a == b:\n        return True", 1)
+        self.assertNotEqual(body_changed, self.repo_text)
+        up_body = self._write_py("upstream_body.py", body_changed)
+        self.assertTrue(check_parity(REPO_RELAY, up_body, all_symbols=True)["ok"])
+        body_report = check_parity(REPO_RELAY, up_body, include_private=True)
+        self.assertFalse(body_report["ok"])
+        self.assertTrue(any("modified symbol definitions" in item and "_safe_digest_equal" in item for item in body_report["drift"]))
+
+        err_no_up = io.StringIO()
+        with contextlib.redirect_stderr(err_no_up):
+            with self.assertRaises(SystemExit) as ctx:
+                parity_main(["--relay", str(REPO_RELAY), "--include-private"])
+        self.assertEqual(ctx.exception.code, 2)
+
     def test_missing_paths_return_exit_code_2(self) -> None:
         missing = self.tmp / "does_not_exist.py"
         for argv in (
