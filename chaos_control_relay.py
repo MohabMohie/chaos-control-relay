@@ -47,6 +47,7 @@ import weakref
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -850,17 +851,25 @@ def _validate_campaign_lease_header_stdlib(
         raise ValueError("CLOCK_SKEW_EXCEEDED: CampaignApprovalLease issued_at_ms exceeds +30s future clock-skew bound")
 
 
+@lru_cache(maxsize=32)
+def _decode_and_check_owner_spki_cached(spki_in: str) -> tuple[bytes, str]:
+    spki_der = _decode_strict_b64(spki_in, "owner_pub_spki_b64", exact_b64_len=124)
+    _decode_p256_spki_der(spki_der)
+    return spki_der, hashlib.sha256(spki_der).hexdigest()
+
+
 def _decode_and_check_owner_spki(owner_pub_spki_b64: str) -> tuple[bytes, str]:
     try:
-        spki_in = owner_pub_spki_b64.strip() if isinstance(owner_pub_spki_b64, str) else owner_pub_spki_b64
-        spki_der = _decode_strict_b64(spki_in, "owner_pub_spki_b64", exact_b64_len=124)
+        if isinstance(owner_pub_spki_b64, str):
+            return _decode_and_check_owner_spki_cached(owner_pub_spki_b64.strip())
+        spki_der = _decode_strict_b64(owner_pub_spki_b64, "owner_pub_spki_b64", exact_b64_len=124)
         _decode_p256_spki_der(spki_der)
+        return spki_der, hashlib.sha256(spki_der).hexdigest()
     except ValueError as exc:
         msg = str(exc)
         if msg.startswith("SPKI_INVALID: "):
             raise
         raise ValueError(f"SPKI_INVALID: {msg}") from exc
-    return spki_der, hashlib.sha256(spki_der).hexdigest()
 
 
 def _verify_envelope_v2_sig_only_stdlib(
@@ -2264,6 +2273,7 @@ class RelayState:
         self._disconnect_epoch: dict[str, int] = {"mobile": 0, "desktop": 0}
         self._drive_client = DriveOAuthClient()
         self._active_connections: int = 0
+        self._active_general_connections: int = 0
         self._max_connections: int = _max_active_connections()
         self._clock_ms: Callable[[], int] = clock_ms or (lambda: int(round(time.time() * 1000)))
         self.devices_state_path: Path = (
@@ -2492,7 +2502,7 @@ async def _ws_send_frame(writer: asyncio.StreamWriter, opcode: int, payload: byt
     await writer.drain()
 
 
-def _unmask_ws_payload(data: bytes, mask: bytes, chunk_size: int = 262_144) -> bytes:
+def _unmask_ws_payload(data: bytes, mask: bytes, chunk_size: int = 65_536) -> bytes:
     if len(mask) != 4:
         raise ValueError("WebSocket mask must be 4 bytes")
     if chunk_size <= 0 or (chunk_size % 4) != 0:
@@ -4310,6 +4320,7 @@ async def _handle_ws(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
     raw_target: str = "/ws",
+    on_authed: Callable[[], None] | None = None,
 ) -> None:
     qs = urllib.parse.parse_qs(urllib.parse.urlsplit(raw_target).query, keep_blank_values=True)
     q_slot = ""
@@ -4695,6 +4706,9 @@ async def _handle_ws(
                     if pending_save is not None:
                         _track_bg_task(state, asyncio.create_task(state.save_devices_state_async()))
                     raise ConnectionError("WebSocket writer no longer active")
+                if on_authed is not None:
+                    on_authed()
+                    on_authed = None
                 try:
                     active_w = state.phone_writer if ws_slot == "mobile" else state.desktop_writer
                     if writer.is_closing() or active_w is not writer:
@@ -5145,6 +5159,7 @@ async def _handle_devices_disconnect(
 
 async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     state._active_connections += 1
+    in_general = False
     try:
         if state._active_connections > state._max_connections:
             try:
@@ -5158,10 +5173,20 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             except (asyncio.TimeoutError, ConnectionError, OSError):
                 pass
             return
+        reserved_cap = max(2, min(8, state._max_connections // 4))
+        general_cap = max(1, state._max_connections - reserved_cap)
+        if state._active_general_connections >= general_cap:
+            in_reserved_lane = True
+            header_timeout_s = 1.5
+        else:
+            in_reserved_lane = False
+            in_general = True
+            state._active_general_connections += 1
+            header_timeout_s = 10.0
         headers: dict[str, str] = {}
         header_lines = 0
         header_bytes = 0
-        async with asyncio.timeout(10.0):
+        async with asyncio.timeout(header_timeout_s):
             try:
                 raw_req_line = await reader.readline()
             except (ValueError, asyncio.LimitOverrunError):
@@ -5269,6 +5294,25 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     return
                 headers[kl] = vs
 
+        is_ws_upgrade = (
+            path == "/ws"
+            and method == "GET"
+            and headers.get("upgrade", "").lower() == "websocket"
+        )
+        is_liveness = path in ("/", "/healthz") and method in ("GET", "HEAD")
+        auth = headers.get("authorization", "")
+        token = auth[7:].strip() if auth.startswith("Bearer ") else ""
+        is_authed_http = _safe_digest_equal(state.secret, token)
+        if in_reserved_lane and not (is_liveness or is_ws_upgrade or is_authed_http):
+            await _send_http_json(
+                writer,
+                503,
+                "Service Unavailable",
+                {"ok": False, "error": "Server busy: general connection limit reached"},
+                drain_timeout_s=0.25,
+            )
+            return
+
         if path == "/ws" and headers.get("upgrade", "").lower() == "websocket":
             if method != "GET":
                 await _send_http_json(
@@ -5291,10 +5335,24 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     {"ok": False, "error": "Invalid or missing Sec-WebSocket-Key"},
                 )
                 return
-            await _handle_ws(state, headers, reader, writer, raw_target=raw_target)
+
+            def _release_general_slot() -> None:
+                nonlocal in_general
+                if in_general:
+                    in_general = False
+                    state._active_general_connections = max(0, state._active_general_connections - 1)
+
+            await _handle_ws(
+                state,
+                headers,
+                reader,
+                writer,
+                raw_target=raw_target,
+                on_authed=_release_general_slot,
+            )
             return
 
-        if path in ("/", "/healthz") and method in ("GET", "HEAD"):
+        if is_liveness:
             await _send_http_json(
                 writer,
                 200,
@@ -5315,9 +5373,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             )
             return
 
-        auth = headers.get("authorization", "")
-        token = auth[7:].strip() if auth.startswith("Bearer ") else ""
-        if not _safe_digest_equal(state.secret, token):
+        if not is_authed_http:
             await _send_http_json(writer, 401, "Unauthorized", {"ok": False, "error": "Unauthorized"})
             return
 
@@ -6044,6 +6100,8 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             writer.close()
         except Exception:
             pass
+        if in_general:
+            state._active_general_connections = max(0, state._active_general_connections - 1)
         state._active_connections = max(0, state._active_connections - 1)
 
 

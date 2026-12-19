@@ -636,23 +636,73 @@ class AsyncIoAndPerfTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(relay._max_active_connections(), expected)
 
         saved_max = self.state._max_connections
-        saved_active = self.state._active_connections
-        self.state._max_connections = 2
-        self.state._active_connections = 2
+        self.state._max_connections = 8  # reserved_cap=2, general_cap=6
+        held: list[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = []
         try:
-            raw_resp = await _raw_http_send(
+            # Fill general lane with 6 real idle TCP connections.
+            for _ in range(6):
+                held.append(await asyncio.open_connection("127.0.0.1", self.port))
+            await _wait_until(lambda: self.state._active_general_connections == 6)
+
+            # Unauthenticated non-liveness HTTP hits 503 when general lane is saturated.
+            raw_unauth = await _raw_http_send(
+                "127.0.0.1",
+                self.port,
+                b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            )
+            head_unauth, _, body_unauth = raw_unauth.partition(b"\r\n\r\n")
+            self.assertTrue(head_unauth.startswith(b"HTTP/1.1 503"), f"got {head_unauth[:64]!r}")
+            self.assertFalse(json.loads(body_unauth.decode("utf-8")).get("ok"))
+
+            # Liveness /healthz and Bearer-authed /health still succeed in reserved lane.
+            raw_hz = await _raw_http_send(
                 "127.0.0.1",
                 self.port,
                 b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
             )
-            head, _, body = raw_resp.partition(b"\r\n\r\n")
-            self.assertTrue(head.startswith(b"HTTP/1.1 503"), f"got {head[:64]!r}")
-            doc = json.loads(body.decode("utf-8"))
-            self.assertFalse(doc.get("ok"))
-            await _wait_until(lambda: self.state._active_connections == 2)
+            self.assertTrue(raw_hz.startswith(b"HTTP/1.1 200"), f"got {raw_hz[:64]!r}")
+            code_auth, body_auth = await asyncio.to_thread(_http_call, "GET", f"{self.base_url}/health")
+            self.assertEqual(code_auth, 200)
+            self.assertTrue(body_auth.get("ok"))
+
+            # Authenticated WS releases its general-lane slot once authed.
+            r_ws, w_ws = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=b"r3-ws-slot-rel01")
+            try:
+                await _wait_until(self.state.is_mobile_online)
+                self.assertEqual(self.state._active_general_connections, 6)
+            finally:
+                w_ws.close()
+                await w_ws.wait_closed()
+            await _wait_until(lambda: not self.state.is_mobile_online())
+
+            # Fill remaining 2 reserved slots with real sockets to hit hard ceiling (8).
+            for _ in range(2):
+                held.append(await asyncio.open_connection("127.0.0.1", self.port))
+            await _wait_until(lambda: self.state._active_connections == 8)
+
+            raw_full = await _raw_http_send(
+                "127.0.0.1",
+                self.port,
+                b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            )
+            head_full, _, body_full = raw_full.partition(b"\r\n\r\n")
+            self.assertTrue(head_full.startswith(b"HTTP/1.1 503"), f"got {head_full[:64]!r}")
+            self.assertFalse(json.loads(body_full.decode("utf-8")).get("ok"))
         finally:
+            for _r, w in held:
+                w.close()
+            for _r, w in held:
+                await w.wait_closed()
             self.state._max_connections = saved_max
-            self.state._active_connections = saved_active
+        await _wait_until(
+            lambda: self.state._active_connections == 0 and self.state._active_general_connections == 0
+        )
+        raw_recovered = await _raw_http_send(
+            "127.0.0.1",
+            self.port,
+            b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        self.assertTrue(raw_recovered.startswith(b"HTTP/1.1 200"))
 
     async def test_handle_client_cancelled_closes_writer_and_decrements_active_connections(self) -> None:
         reader = asyncio.StreamReader()
@@ -660,6 +710,7 @@ class AsyncIoAndPerfTests(unittest.IsolatedAsyncioTestCase):
         writer.is_closing.return_value = False
         writer.wait_closed = mock.AsyncMock(return_value=None)
         self.assertEqual(self.state._active_connections, 0)
+        self.assertEqual(self.state._active_general_connections, 0)
 
         task = asyncio.create_task(relay.handle_client(self.state, reader, writer))
         await _wait_until(lambda: self.state._active_connections == 1)
@@ -669,6 +720,25 @@ class AsyncIoAndPerfTests(unittest.IsolatedAsyncioTestCase):
 
         writer.close.assert_called_once()
         self.assertEqual(self.state._active_connections, 0)
+        self.assertEqual(self.state._active_general_connections, 0)
+
+    def test_owner_spki_decode_cache_reuses_parsed_result_and_skips_errors(self) -> None:
+        relay._decode_and_check_owner_spki_cached.cache_clear()
+        with self.assertRaises(ValueError):
+            relay._decode_and_check_owner_spki("not-valid-spki")
+        self.assertEqual(relay._decode_and_check_owner_spki_cached.cache_info().currsize, 0)
+        with self.assertRaises(ValueError):
+            relay._decode_and_check_owner_spki(123)  # type: ignore[arg-type]
+        self.assertEqual(relay._decode_and_check_owner_spki_cached.cache_info().currsize, 0)
+
+        # Valid SPKI from test_edge_crypto helper
+        from tests.test_edge_crypto import SPKI_B64
+
+        with mock.patch.object(relay, "_decode_p256_spki_der", wraps=relay._decode_p256_spki_der) as spy_der:
+            res1 = relay._decode_and_check_owner_spki(SPKI_B64)
+            res2 = relay._decode_and_check_owner_spki(f" {SPKI_B64} ")
+        self.assertEqual(res1, res2)
+        self.assertEqual(spy_der.call_count, 1)
 
     async def test_r2_pong_flood_and_drive_lease_not_consumed_on_invalid_input(self) -> None:
         r_pong, w_pong, _ = await _ws_open_challenge("127.0.0.1", self.port, key_bytes=b"t4-pong-flood-01")
