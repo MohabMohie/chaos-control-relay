@@ -1,3 +1,5 @@
+> **Deprecated & Archived — Moved to Monorepo:** This standalone relay repository is archived (read-only) for live deployment continuity during cutover. All development and canonical relay releases now live in [`AutomatestHQ/chaos-control/relay-server`](https://github.com/AutomatestHQ/chaos-control/tree/main/relay-server). Switch Render deploys to `AutomatestHQ/chaos-control` with `Blueprint Path: relay-server/render.yaml` (`rootDir: relay-server`).
+
 # ChaosControl Cloud Relay (`v1.3.0`)
 
 Zero-dependency Python 3.11+ `asyncio` WebSocket & HTTPS relay for **ChaosControl** (`org.automatest.chaoscontrol`), featuring live 2-slot multi-device presence (`mobile` + `desktop`), remote device rename & disconnect controls, ADR-003 Single-Upfront-Approval Law (`MAX_APPROVALS = 1`, `CampaignApprovalLease`, `ChaosEnvelope v3.2`), a multi-step batch runner, a bounded Gemini 2.5 Flash function-calling goal runner, blind E2EE `ChaosEnvelope v2/v3` pass-through, and an automated Google Drive Task Queue Worker.
