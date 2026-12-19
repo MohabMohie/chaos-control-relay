@@ -542,7 +542,7 @@ class AsyncIoAndPerfTests(unittest.IsolatedAsyncioTestCase):
         mask = b"\x37\xfa\x21\x3d"
         raw_full = random.Random(42).randbytes(600_000)
         expected_full = bytes(b ^ mask[i & 3] for i, b in enumerate(raw_full))
-        for length in (0, 1, 3, 4, 125, 262_143, 262_144, 262_145, 262_144 + 6, 600_000):
+        for length in (0, 1, 3, 4, 125, 65_535, 65_536, 65_537, 65_536 + 6, 262_144, 600_000):
             with self.subTest(length=length):
                 got = relay._unmask_ws_payload(raw_full[:length], mask)
                 self.assertEqual(got, expected_full[:length])
@@ -636,23 +636,124 @@ class AsyncIoAndPerfTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(relay._max_active_connections(), expected)
 
         saved_max = self.state._max_connections
-        saved_active = self.state._active_connections
-        self.state._max_connections = 2
-        self.state._active_connections = 2
+        self.state._max_connections = 8  # reserved_cap=2, general_cap=6
+        held: list[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = []
         try:
-            raw_resp = await _raw_http_send(
+            # Verify on_authed moves a general-lane WS into _active_authed_ws without enlarging unauth cap.
+            for _ in range(5):
+                held.append(await asyncio.open_connection("127.0.0.1", self.port))
+            await _wait_until(lambda: self.state._active_general_connections == 5)
+            r_gen_ws, w_gen_ws = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=b"r3-gen-ws-move01")
+            try:
+                await _wait_until(lambda: self.state._active_authed_ws == 1)
+                self.assertEqual(self.state._active_general_connections, 5)
+                # general_cap = 8 - 2 - 1 = 5 -> unauth HTTP already hits 503, reserving both reserved slots!
+                raw_after_ws = await _raw_http_send(
+                    "127.0.0.1", self.port, b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                )
+                self.assertTrue(raw_after_ws.startswith(b"HTTP/1.1 503"), f"got {raw_after_ws[:64]!r}")
+                await _wait_until(lambda: self.state._active_connections == 6)
+            finally:
+                w_gen_ws.close()
+                await w_gen_ws.wait_closed()
+            await _wait_until(lambda: self.state._active_authed_ws == 0 and self.state._active_connections == 5)
+
+            # Fill 6th general slot with a real idle TCP connection.
+            held.append(await asyncio.open_connection("127.0.0.1", self.port))
+            await _wait_until(lambda: self.state._active_general_connections == 6)
+
+            # Unauthenticated non-liveness HTTP and bogus /ws upgrade hit 503 in reserved lane.
+            raw_unauth = await _raw_http_send(
+                "127.0.0.1",
+                self.port,
+                b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            )
+            head_unauth, _, body_unauth = raw_unauth.partition(b"\r\n\r\n")
+            self.assertTrue(head_unauth.startswith(b"HTTP/1.1 503"), f"got {head_unauth[:64]!r}")
+            self.assertFalse(json.loads(body_unauth.decode("utf-8")).get("ok"))
+            await _wait_until(lambda: self.state._active_connections == 6)
+
+            raw_bad_ws = await _raw_http_send(
+                "127.0.0.1",
+                self.port,
+                b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: bad\r\n\r\n",
+            )
+            self.assertTrue(raw_bad_ws.startswith(b"HTTP/1.1 503"), f"got {raw_bad_ws[:64]!r}")
+            await _wait_until(lambda: self.state._active_connections == 6)
+
+            # Liveness /healthz and Bearer-authed /health still succeed in reserved lane.
+            raw_hz = await _raw_http_send(
                 "127.0.0.1",
                 self.port,
                 b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
             )
-            head, _, body = raw_resp.partition(b"\r\n\r\n")
-            self.assertTrue(head.startswith(b"HTTP/1.1 503"), f"got {head[:64]!r}")
-            doc = json.loads(body.decode("utf-8"))
-            self.assertFalse(doc.get("ok"))
-            await _wait_until(lambda: self.state._active_connections == 2)
+            self.assertTrue(raw_hz.startswith(b"HTTP/1.1 200"), f"got {raw_hz[:64]!r}")
+            await _wait_until(lambda: self.state._active_connections == 6)
+
+            code_auth, body_auth = await asyncio.to_thread(_http_call, "GET", f"{self.base_url}/health")
+            self.assertEqual(code_auth, 200)
+            self.assertTrue(body_auth.get("ok"))
+            await _wait_until(lambda: self.state._active_connections == 6)
+
+            # Reserved-lane pre-auth WS sub-cap (1 at cap=8) keeps the 2nd reserved slot free for /healthz.
+            r_pre, w_pre, _ = await _ws_open_challenge("127.0.0.1", self.port, key_bytes=b"r3-preauth-cap01")
+            try:
+                await _wait_until(lambda: self.state._active_reserved_preauth_ws == 1)
+                r_pre2, w_pre2 = await asyncio.open_connection("127.0.0.1", self.port)
+                try:
+                    w_pre2.write(
+                        b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                        b"Sec-WebSocket-Key: cjMtcHJlYXV0aC1jYXAyIQ==\r\n\r\n"
+                    )
+                    await w_pre2.drain()
+                    raw_pre2 = await asyncio.wait_for(r_pre2.read(), timeout=2.0)
+                    self.assertTrue(raw_pre2.startswith(b"HTTP/1.1 503"), f"got {raw_pre2[:64]!r}")
+                finally:
+                    w_pre2.close()
+                    await w_pre2.wait_closed()
+                await _wait_until(lambda: self.state._active_connections == 7)
+                raw_hz2 = await _raw_http_send(
+                    "127.0.0.1", self.port, b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                )
+                self.assertTrue(raw_hz2.startswith(b"HTTP/1.1 200"), f"got {raw_hz2[:64]!r}")
+            finally:
+                w_pre.close()
+                await w_pre.wait_closed()
+            await _wait_until(
+                lambda: self.state._active_reserved_preauth_ws == 0 and self.state._active_connections == 6
+            )
+
+            # Fill remaining 2 reserved slots with real sockets to hit hard ceiling (8).
+            for _ in range(2):
+                held.append(await asyncio.open_connection("127.0.0.1", self.port))
+            await _wait_until(lambda: self.state._active_connections == 8)
+
+            raw_full = await _raw_http_send(
+                "127.0.0.1",
+                self.port,
+                b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            )
+            head_full, _, body_full = raw_full.partition(b"\r\n\r\n")
+            self.assertTrue(head_full.startswith(b"HTTP/1.1 503"), f"got {head_full[:64]!r}")
+            self.assertFalse(json.loads(body_full.decode("utf-8")).get("ok"))
         finally:
+            for _r, w in held:
+                w.close()
+            for _r, w in held:
+                await w.wait_closed()
             self.state._max_connections = saved_max
-            self.state._active_connections = saved_active
+        await _wait_until(
+            lambda: self.state._active_connections == 0
+            and self.state._active_general_connections == 0
+            and self.state._active_authed_ws == 0
+            and self.state._active_reserved_preauth_ws == 0
+        )
+        raw_recovered = await _raw_http_send(
+            "127.0.0.1",
+            self.port,
+            b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        self.assertTrue(raw_recovered.startswith(b"HTTP/1.1 200"))
 
     async def test_handle_client_cancelled_closes_writer_and_decrements_active_connections(self) -> None:
         reader = asyncio.StreamReader()
@@ -660,6 +761,7 @@ class AsyncIoAndPerfTests(unittest.IsolatedAsyncioTestCase):
         writer.is_closing.return_value = False
         writer.wait_closed = mock.AsyncMock(return_value=None)
         self.assertEqual(self.state._active_connections, 0)
+        self.assertEqual(self.state._active_general_connections, 0)
 
         task = asyncio.create_task(relay.handle_client(self.state, reader, writer))
         await _wait_until(lambda: self.state._active_connections == 1)
@@ -669,6 +771,26 @@ class AsyncIoAndPerfTests(unittest.IsolatedAsyncioTestCase):
 
         writer.close.assert_called_once()
         self.assertEqual(self.state._active_connections, 0)
+        self.assertEqual(self.state._active_general_connections, 0)
+
+    def test_owner_spki_decode_cache_reuses_parsed_result_and_skips_errors(self) -> None:
+        self.addCleanup(relay._decode_and_check_owner_spki_cached.cache_clear)
+        relay._decode_and_check_owner_spki_cached.cache_clear()
+        with self.assertRaises(ValueError):
+            relay._decode_and_check_owner_spki("not-valid-spki")
+        self.assertEqual(relay._decode_and_check_owner_spki_cached.cache_info().currsize, 0)
+        with self.assertRaises(ValueError):
+            relay._decode_and_check_owner_spki(123)  # type: ignore[arg-type]
+        self.assertEqual(relay._decode_and_check_owner_spki_cached.cache_info().currsize, 0)
+
+        # Valid SPKI from test_edge_crypto helper
+        from tests.test_edge_crypto import SPKI_B64
+
+        with mock.patch.object(relay, "_decode_p256_spki_der", wraps=relay._decode_p256_spki_der) as spy_der:
+            res1 = relay._decode_and_check_owner_spki(SPKI_B64)
+            res2 = relay._decode_and_check_owner_spki(f" {SPKI_B64} ")
+        self.assertEqual(res1, res2)
+        self.assertEqual(spy_der.call_count, 1)
 
     async def test_r2_pong_flood_and_drive_lease_not_consumed_on_invalid_input(self) -> None:
         r_pong, w_pong, _ = await _ws_open_challenge("127.0.0.1", self.port, key_bytes=b"t4-pong-flood-01")
