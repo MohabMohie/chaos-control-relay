@@ -12,6 +12,7 @@ import json
 import os
 import random
 import stat
+import struct
 import tempfile
 import threading
 import unittest
@@ -737,6 +738,358 @@ class AsyncIoAndPerfTests(unittest.IsolatedAsyncioTestCase):
                     )
                 )
         self.assertEqual(cmds, [])
+
+    async def test_ws_auth_slow_flush_never_holds_writer_lock_or_kills_socket(self) -> None:
+        real_write = self.state._write_devices_state_bytes
+        write_entered = threading.Event()
+        release_write = threading.Event()
+
+        def _slow_write(seq: int, raw: bytes) -> None:
+            write_entered.set()
+            release_write.wait(timeout=2.0)
+            real_write(seq, raw)
+
+        reader, writer, nonce = await _ws_open_challenge("127.0.0.1", self.port, key_bytes=b"r1-slow-flush-01")
+        try:
+            sig = hmac.new(TEST_SECRET.encode("utf-8"), nonce.encode("utf-8"), hashlib.sha256).hexdigest()
+            with mock.patch.object(self.state, "_write_devices_state_bytes", side_effect=_slow_write):
+                writer.write(
+                    _ws_client_frame(
+                        0x1,
+                        json.dumps({"type": "auth", "hmac": sig, "slot": "mobile", "nickname": "s25"}).encode("utf-8"),
+                    )
+                )
+                await writer.drain()
+                await _wait_until(write_entered.is_set)
+                # Writer is not yet published and no writer_lock is held during fsync.
+                self.assertFalse(self.state.is_mobile_online())
+                self.assertFalse(any(lk.locked() for lk in self.state._writer_locks.values()))
+                code_during, _ = await asyncio.to_thread(
+                    _http_call, "POST", f"{self.base_url}/rpc", {"cmd": "ping"}
+                )
+                self.assertEqual(code_during, 503)
+                release_write.set()
+                _, op1, raw1 = await asyncio.wait_for(relay._ws_read_frame(reader), timeout=2.0)
+                self.assertEqual(op1, 0x1)
+                self.assertEqual(json.loads(raw1.decode("utf-8")).get("type"), "authed")
+                self.assertTrue(self.state.is_mobile_online())
+
+                rpc_task = asyncio.create_task(
+                    asyncio.to_thread(_http_call, "POST", f"{self.base_url}/rpc", {"cmd": "ping"})
+                )
+                _, op2, raw2 = await asyncio.wait_for(relay._ws_read_frame(reader), timeout=2.0)
+                self.assertEqual(op2, 0x1)
+                msg2 = json.loads(raw2.decode("utf-8"))
+                self.assertEqual(msg2.get("type"), "rpc")
+                reply = {"type": "rpc_result", "id": msg2["id"], "result": {"ok": True}}
+                writer.write(_ws_client_frame(0x1, json.dumps(reply).encode("utf-8")))
+                await writer.drain()
+                code_after, body_after = await asyncio.wait_for(rpc_task, timeout=2.0)
+                self.assertEqual(code_after, 200)
+                self.assertTrue(body_after.get("ok"))
+        finally:
+            release_write.set()
+            writer.close()
+            await writer.wait_closed()
+
+    async def test_ws_auth_disconnect_epoch_suppresses_explicit_reconnect_during_flush(self) -> None:
+        self.state.devices["mobile"]["disconnected_by_user"] = True
+        orig_flush = self.state._flush_devices_state_bytes_async
+        flush_called = asyncio.Event()
+
+        async def _disconnect_during_flush(seq: int, raw: bytes) -> None:
+            await orig_flush(seq, raw)
+            if not flush_called.is_set():
+                flush_called.set()
+                code, _ = await asyncio.to_thread(
+                    _http_call, "POST", f"{self.base_url}/devices/disconnect", {"slot": "mobile", "action": "disconnect"}
+                )
+                self.assertEqual(code, 200)
+
+        reader, writer, nonce = await _ws_open_challenge(
+            "127.0.0.1", self.port, query="?slot=mobile&reconnect=1", key_bytes=b"r1-epoch-disc-01"
+        )
+        received: list[dict[str, Any]] = []
+        closed = False
+        try:
+            sig = hmac.new(TEST_SECRET.encode("utf-8"), nonce.encode("utf-8"), hashlib.sha256).hexdigest()
+            with mock.patch.object(self.state, "_flush_devices_state_bytes_async", side_effect=_disconnect_during_flush):
+                writer.write(
+                    _ws_client_frame(
+                        0x1,
+                        json.dumps({"type": "auth", "hmac": sig, "slot": "mobile", "reconnect": True}).encode("utf-8"),
+                    )
+                )
+                await writer.drain()
+                try:
+                    while True:
+                        _, op, raw = await asyncio.wait_for(relay._ws_read_frame(reader), timeout=2.0)
+                        if op == 0x8:
+                            closed = True
+                            break
+                        if op == 0x1:
+                            received.append(json.loads(raw.decode("utf-8")))
+                except (asyncio.IncompleteReadError, ConnectionError):
+                    closed = True
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+        self.assertTrue(flush_called.is_set())
+        self.assertTrue(closed)
+        self.assertFalse(any(m.get("type") == "authed" for m in received))
+        self.assertFalse(self.state.is_mobile_online())
+        await _wait_until(
+            lambda: self.state_file.is_file()
+            and json.loads(self.state_file.read_text(encoding="utf-8"))["devices"]["mobile"]["disconnected_by_user"]
+            is True
+        )
+
+    async def test_ws_auth_suppressed_reconciles_disk_to_committed_memory(self) -> None:
+        self.state.devices["mobile"]["disconnected_by_user"] = True
+        self.state.devices["mobile"]["device_id"] = "old-mob"
+        orig_flush = self.state._flush_devices_state_bytes_async
+        hook_hit = False
+
+        async def _disconnect_without_persist(seq: int, raw: bytes) -> None:
+            nonlocal hook_hit
+            await orig_flush(seq, raw)
+            if not hook_hit:
+                hook_hit = True
+                async with self.state.write_lock:
+                    self.state._disconnect_epoch["mobile"] += 1
+                    self.state.devices["mobile"]["disconnected_by_user"] = True
+
+        reader, writer, nonce = await _ws_open_challenge(
+            "127.0.0.1", self.port, query="?slot=mobile&reconnect=1", key_bytes=b"r1-supp-recon-01"
+        )
+        closed = False
+        try:
+            sig = hmac.new(TEST_SECRET.encode("utf-8"), nonce.encode("utf-8"), hashlib.sha256).hexdigest()
+            with mock.patch.object(self.state, "_flush_devices_state_bytes_async", side_effect=_disconnect_without_persist):
+                writer.write(
+                    _ws_client_frame(
+                        0x1,
+                        json.dumps(
+                            {
+                                "type": "auth",
+                                "hmac": sig,
+                                "slot": "mobile",
+                                "device_id": "new-uncommitted",
+                                "reconnect": True,
+                            }
+                        ).encode("utf-8"),
+                    )
+                )
+                await writer.drain()
+                try:
+                    await asyncio.wait_for(relay._ws_read_frame(reader), timeout=2.0)
+                    self.fail("expected connection close on suppressed auth")
+                except (asyncio.IncompleteReadError, ConnectionError):
+                    closed = True
+            await _wait_until(
+                lambda: self.state_file.is_file()
+                and json.loads(self.state_file.read_text(encoding="utf-8"))["devices"]["mobile"]["disconnected_by_user"]
+                is True
+                and json.loads(self.state_file.read_text(encoding="utf-8"))["devices"]["mobile"]["device_id"]
+                == "old-mob"
+            )
+            saved = json.loads(self.state_file.read_text(encoding="utf-8"))["devices"]["mobile"]
+            self.assertTrue(closed)
+            self.assertIs(saved["disconnected_by_user"], True)
+            self.assertEqual(saved["device_id"], "old-mob")
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async def test_ws_auth_concurrent_other_slot_save_triggers_resave(self) -> None:
+        self.state.devices["mobile"]["disconnected_by_user"] = True
+        self.state.devices["mobile"]["device_id"] = "old-mob"
+        orig_flush = self.state._flush_devices_state_bytes_async
+        hook_hit = False
+
+        async def _other_slot_hb_during_flush(seq: int, raw: bytes) -> None:
+            nonlocal hook_hit
+            await orig_flush(seq, raw)
+            if not hook_hit:
+                hook_hit = True
+                code, _ = await asyncio.to_thread(
+                    _http_call,
+                    "POST",
+                    f"{self.base_url}/devices/heartbeat",
+                    {"slot": "desktop", "nickname": "rog-r1", "platform": "linux"},
+                )
+                self.assertEqual(code, 200)
+
+        reader, writer, nonce = await _ws_open_challenge(
+            "127.0.0.1", self.port, query="?slot=mobile&reconnect=1", key_bytes=b"r1-seq-clobber-1"
+        )
+        try:
+            sig = hmac.new(TEST_SECRET.encode("utf-8"), nonce.encode("utf-8"), hashlib.sha256).hexdigest()
+            with mock.patch.object(self.state, "_flush_devices_state_bytes_async", side_effect=_other_slot_hb_during_flush):
+                writer.write(
+                    _ws_client_frame(
+                        0x1,
+                        json.dumps(
+                            {
+                                "type": "auth",
+                                "hmac": sig,
+                                "slot": "mobile",
+                                "device_id": "new-mob-r1",
+                                "reconnect": True,
+                            }
+                        ).encode("utf-8"),
+                    )
+                )
+                await writer.drain()
+                _, op, raw = await asyncio.wait_for(relay._ws_read_frame(reader), timeout=2.0)
+                self.assertEqual(op, 0x1)
+                self.assertEqual(json.loads(raw.decode("utf-8")).get("type"), "authed")
+            await _wait_until(
+                lambda: self.state_file.is_file()
+                and json.loads(self.state_file.read_text(encoding="utf-8"))["devices"]["mobile"]["device_id"]
+                == "new-mob-r1"
+                and json.loads(self.state_file.read_text(encoding="utf-8"))["devices"]["mobile"]["disconnected_by_user"]
+                is False
+                and json.loads(self.state_file.read_text(encoding="utf-8"))["devices"]["desktop"]["nickname"]
+                == "rog-r1"
+            )
+            saved = json.loads(self.state_file.read_text(encoding="utf-8"))["devices"]
+            self.assertEqual(saved["mobile"]["device_id"], "new-mob-r1")
+            self.assertIs(saved["mobile"]["disconnected_by_user"], False)
+            self.assertEqual(saved["desktop"]["nickname"], "rog-r1")
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async def test_ws_auth_rename_during_flush_preserves_nickname_and_resaves(self) -> None:
+        orig_flush = self.state._flush_devices_state_bytes_async
+        hook_hit = False
+
+        async def _rename_during_flush(seq: int, raw: bytes) -> None:
+            nonlocal hook_hit
+            await orig_flush(seq, raw)
+            if not hook_hit:
+                hook_hit = True
+                code, _ = await asyncio.to_thread(
+                    _http_call,
+                    "POST",
+                    f"{self.base_url}/devices/rename",
+                    {"slot": "mobile", "new_nickname": "s25-renamed"},
+                )
+                self.assertEqual(code, 200)
+
+        reader, writer, nonce = await _ws_open_challenge("127.0.0.1", self.port, key_bytes=b"r1-ren-flush-001")
+        try:
+            sig = hmac.new(TEST_SECRET.encode("utf-8"), nonce.encode("utf-8"), hashlib.sha256).hexdigest()
+            with mock.patch.object(self.state, "_flush_devices_state_bytes_async", side_effect=_rename_during_flush):
+                writer.write(
+                    _ws_client_frame(
+                        0x1,
+                        json.dumps(
+                            {
+                                "type": "auth",
+                                "hmac": sig,
+                                "slot": "mobile",
+                                "nickname": "s25-old",
+                                "device_id": "mob-r1-merged",
+                            }
+                        ).encode("utf-8"),
+                    )
+                )
+                await writer.drain()
+                _, op, raw = await asyncio.wait_for(relay._ws_read_frame(reader), timeout=2.0)
+                self.assertEqual(op, 0x1)
+                self.assertEqual(json.loads(raw.decode("utf-8")).get("nickname"), "s25-renamed")
+            await _wait_until(
+                lambda: self.state_file.is_file()
+                and json.loads(self.state_file.read_text(encoding="utf-8"))["devices"]["mobile"]["nickname"]
+                == "s25-renamed"
+                and json.loads(self.state_file.read_text(encoding="utf-8"))["devices"]["mobile"]["device_id"]
+                == "mob-r1-merged"
+            )
+            saved = json.loads(self.state_file.read_text(encoding="utf-8"))["devices"]["mobile"]
+            self.assertEqual(saved["nickname"], "s25-renamed")
+            self.assertEqual(saved["device_id"], "mob-r1-merged")
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async def test_ws_device_hello_serialized_under_write_lock(self) -> None:
+        r_mob, w_mob = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=b"r1-hello-lock-01")
+        orig_apply = relay._apply_ws_device_metadata
+        lock_states: list[bool] = []
+
+        def _spy_apply(*args: Any, **kwargs: Any) -> str:
+            lock_states.append(self.state.write_lock.locked())
+            return orig_apply(*args, **kwargs)
+
+        try:
+            with mock.patch.object(relay, "_apply_ws_device_metadata", side_effect=_spy_apply):
+                w_mob.write(
+                    _ws_client_frame(
+                        0x1,
+                        json.dumps({"type": "device_hello", "slot": "mobile", "device_id": "hello-locked"}).encode("utf-8"),
+                    )
+                )
+                await w_mob.drain()
+                await _wait_until(lambda: self.state.devices["mobile"]["device_id"] == "hello-locked")
+            self.assertEqual(lock_states, [True])
+            self.assertEqual(self.state.devices["mobile"]["device_id"], "hello-locked")
+        finally:
+            w_mob.close()
+            await w_mob.wait_closed()
+
+    async def test_ws_protocol_errors_close_with_1002(self) -> None:
+        mask = b"\x01\x02\x03\x04"
+        cases: list[tuple[str, bytes, bytes, bool]] = [
+            ("rsv1", b"r1-rsv1-bit-0001", bytes([0xC1, 0x80]) + mask, False),
+            ("rsv2", b"r1-rsv2-bit-0001", bytes([0xA1, 0x80]) + mask, False),
+            ("rsv3", b"r1-rsv3-bit-0001", bytes([0x91, 0x80]) + mask, False),
+            ("reserved_0x3", b"r1-op-0x3-000001", bytes([0x83, 0x80]) + mask, False),
+            ("reserved_0xB", b"r1-op-0xb-000001", bytes([0x8B, 0x80]) + mask, False),
+            ("frag_ping", b"r1-frag-ping-001", _ws_client_frame(0x9, b"p", fin=False), False),
+            ("oversized_ping", b"r1-big-ping-0001", _ws_client_frame(0x9, b"x" * 126, fin=True), False),
+            ("close_len_1", b"r1-close-len1-01", _ws_client_frame(0x8, b"\x03", fin=True), False),
+            (
+                "mid_frag_data",
+                b"r1-mid-frag-0001",
+                _ws_client_frame(0x1, b'{"type":', fin=False) + _ws_client_frame(0x1, b'{"type":"ping"}', fin=True),
+                False,
+            ),
+            ("orphan_cont", b"r1-unexp-cont-01", _ws_client_frame(0x0, b"orphan", fin=True), False),
+            ("preauth_cont", b"r1-preauth-c-001", _ws_client_frame(0x0, b"orphan", fin=True), True),
+        ]
+        for label, key_bytes, raw_bytes, preauth in cases:
+            with self.subTest(case=label):
+                if preauth:
+                    reader, writer, _ = await _ws_open_challenge("127.0.0.1", self.port, key_bytes=key_bytes)
+                else:
+                    reader, writer = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=key_bytes)
+                try:
+                    writer.write(raw_bytes)
+                    await writer.drain()
+                    _, op, payload = await asyncio.wait_for(relay._ws_read_frame(reader), timeout=2.0)
+                    self.assertEqual(op, 0x8)
+                    self.assertEqual(struct.unpack("!H", payload)[0], 1002)
+                    eof_data = await asyncio.wait_for(reader.read(), timeout=2.0)
+                    self.assertEqual(eof_data, b"")
+                    if not preauth:
+                        await _wait_until(lambda: not self.state.is_mobile_online())
+                        self.assertEqual(len(self.state._writer_locks), 0)
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+
+    def test_main_secret_error_message_matches_length_check(self) -> None:
+        with (
+            mock.patch.dict(os.environ, {"CHAOS_CONTROL_SECRET": "short"}, clear=False),
+            mock.patch("sys.argv", ["chaos_control_relay.py"]),
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                relay.main()
+        self.assertIn(">=32 characters", str(ctx.exception))
+        self.assertNotIn("hex chars", str(ctx.exception))
 
 
 if __name__ == "__main__":
