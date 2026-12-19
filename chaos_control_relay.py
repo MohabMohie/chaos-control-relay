@@ -2360,6 +2360,7 @@ class RelayState:
             "paired": True,
             "status": "online" if mob_online else ("disconnected" if mob_disc else "offline"),
             "online": mob_online,
+            "ws_connected": self.phone_writer is not None,
             "last_seen_ms": int(mob.get("last_seen_ms", 0) or 0),
             "disconnected_by_user": mob_disc,
             "device_id": str(mob.get("device_id") or ""),
@@ -2376,6 +2377,7 @@ class RelayState:
                 "paired": False,
                 "status": "unpaired",
                 "online": False,
+                "ws_connected": False,
                 "last_seen_ms": 0,
                 "disconnected_by_user": bool(desk.get("disconnected_by_user", False)),
                 "device_id": "",
@@ -2391,6 +2393,7 @@ class RelayState:
                 "paired": True,
                 "status": "online" if desk_online else ("disconnected" if desk_disc else "offline"),
                 "online": desk_online,
+                "ws_connected": self.desktop_writer is not None,
                 "last_seen_ms": int(desk.get("last_seen_ms", 0) or 0),
                 "disconnected_by_user": desk_disc,
                 "device_id": str(desk.get("device_id") or ""),
@@ -4135,6 +4138,12 @@ async def process_drive_queue_once(
         file_id = str(fmeta.get("id") or "").strip()
         file_name = str(fmeta.get("name") or "").strip()
         if not file_id or not file_name or "DONE_" in file_name:
+            continue
+        app_props = fmeta.get("appProperties") if isinstance(fmeta.get("appProperties"), dict) else {}
+        hinted_slot = str(app_props.get("target_slot") or "").strip().lower()
+        if hinted_slot == "desktop" and not state.is_desktop_ws_online():
+            continue
+        if hinted_slot == "mobile" and not state.is_mobile_online():
             continue
 
         # Fail-closed Single-Owner Drive Firewall BEFORE renaming or downloading untrusted files!

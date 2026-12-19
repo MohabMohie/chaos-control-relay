@@ -1011,6 +1011,65 @@ class DesktopRoutingAndWsReconnectTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self._exercise_reconnect_slot("mobile"))
         self.assertTrue(await self._exercise_reconnect_slot("desktop"))
 
+    async def test_ws_connected_field_and_drive_hinted_slot_skip(self) -> None:
+        c0, d0 = await asyncio.to_thread(_http_call, "GET", f"{self.base_url}/devices")
+        self.assertEqual(c0, 200)
+        by_slot0 = {d["slot"]: d for d in d0["devices"]}
+        self.assertIs(by_slot0["mobile"]["ws_connected"], False)
+        self.assertIs(by_slot0["desktop"]["ws_connected"], False)
+
+        # Connect desktop WS only; Drive queue file hinted for mobile must stay unclaimed.
+        desk_r, desk_w, _ = await self._connect_ws("desktop")
+        try:
+            await _wait_until(lambda: self.state.is_desktop_ws_online())
+            c1, d1 = await asyncio.to_thread(_http_call, "GET", f"{self.base_url}/devices")
+            self.assertEqual(c1, 200)
+            by_slot1 = {d["slot"]: d for d in d1["devices"]}
+            self.assertIs(by_slot1["desktop"]["ws_connected"], True)
+            self.assertIs(by_slot1["mobile"]["ws_connected"], False)
+
+            claimed: list[str] = []
+
+            class HintedDriveClient:
+                def get_access_token(self, *_a: str) -> str:
+                    return "tok"
+
+                def list_unclaimed_tasks(self, *_a: str) -> list[dict[str, Any]]:
+                    return [
+                        {
+                            "id": "mob-hint-1",
+                            "name": "task-mob-hint.json",
+                            "shared": False,
+                            "ownedByMe": True,
+                            "owners": [{"me": True}],
+                            "permissions": [{"type": "user", "role": "owner"}],
+                            "appProperties": {"owner_hash": OWNER_HASH, "target_slot": "mobile"},
+                        }
+                    ]
+
+                def claim_file(self, _tok: str, fid: str, _name: str) -> dict[str, Any]:
+                    claimed.append(fid)
+                    return {"id": fid}
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GDRIVE_CLIENT_ID": "cid",
+                    "GDRIVE_CLIENT_SECRET": "csec",
+                    "GDRIVE_REFRESH_TOKEN": "rtok",
+                    "GDRIVE_QUEUE_FOLDER_ID": "mock-q-id",
+                    "GDRIVE_RESULTS_FOLDER_ID": "mock-r-id",
+                },
+                clear=False,
+            ):
+                processed = await relay.process_drive_queue_once(self.state, drive_client=HintedDriveClient())  # type: ignore[arg-type]
+            self.assertEqual(processed, 0)
+            self.assertEqual(claimed, [])
+        finally:
+            del desk_r
+            desk_w.close()
+            await desk_w.wait_closed()
+
 
 if __name__ == "__main__":
     unittest.main()
