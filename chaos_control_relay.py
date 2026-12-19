@@ -4259,9 +4259,11 @@ async def _handle_ws(
             # RFC 6455 Sections 5.4 & 5.5: control frames (opcode >= 0x8) may interleave
             # between fragmented data frames, must be final, and must not exceed 125 bytes.
             if opcode >= 0x8:
-                if opcode >= 0xB or not fin or len(payload) > 125:
+                if not fin or len(payload) > 125:
                     raise _WsProtocolError("Invalid WebSocket control frame")
                 if opcode == 0x8:
+                    if len(payload) == 1:
+                        raise _WsProtocolError("Invalid WebSocket close frame payload length")
                     break
                 if opcode == 0x9:
                     if not authed:
@@ -4278,8 +4280,10 @@ async def _handle_ws(
                     continue
                 continue
 
-            if not authed and (opcode in (0x0, 0x2) or (opcode == 0x1 and not fin)):
-                raise _WsProtocolError("Unauthenticated WebSocket frame must be final text")
+            if not authed and opcode == 0x0:
+                raise _WsProtocolError("Unexpected WebSocket continuation frame before auth")
+            if not authed and (opcode == 0x2 or (opcode == 0x1 and not fin)):
+                raise ValueError("Unauthenticated WebSocket frame must be final text")
 
             if opcode in (0x1, 0x2):
                 if frag_opcode != 0:
@@ -4543,6 +4547,13 @@ async def _handle_ws(
                         }
                         if candidate_slot_snap is not None and live_slot_snap != candidate_slot_snap:
                             needs_resave = True
+                        elif pending_save is not None:
+                            with state._state_seq_lock:
+                                if (
+                                    state._state_save_seq != pending_save[0]
+                                    or state._state_written_seq < pending_save[0]
+                                ):
+                                    needs_resave = True
                         authed = True
                         writer_lock = state._writer_locks.get(writer)
                         if writer_lock is None:
@@ -4550,6 +4561,8 @@ async def _handle_ws(
                             state._writer_locks[writer] = writer_lock
                         await writer_lock.acquire()
                 if suppressed:
+                    if pending_save is not None:
+                        _track_bg_task(state, asyncio.create_task(state.save_devices_state_async()))
                     raise ConnectionError("WebSocket writer no longer active")
                 try:
                     active_w = state.phone_writer if ws_slot == "mobile" else state.desktop_writer
@@ -4566,8 +4579,8 @@ async def _handle_ws(
                 finally:
                     if writer_lock is not None:
                         writer_lock.release()
-                if needs_resave:
-                    _track_bg_task(state, asyncio.create_task(state.save_devices_state_async()))
+                    if needs_resave:
+                        _track_bg_task(state, asyncio.create_task(state.save_devices_state_async()))
             elif mtype == "device_hello" and authed:
                 hello_slot = str(msg.get("slot") or ws_slot or "mobile").strip().lower()
                 if hello_slot not in VALID_DEVICE_SLOTS or hello_slot != ws_slot:
