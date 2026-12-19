@@ -825,7 +825,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(c_forb_batch, 403)
 
-        # M-2: Drive blind E2EE wave 0 succeeds after /campaign/register-lease
+        # M-2: Drive blind E2EE v3 wave 0 succeeds and uses isolated passthrough ledger when SPKI unset
         env_lease = _make_test_campaign_lease("r2-drive-env", tap1, now_ms=self.fake_now_ms)
         self.state.campaign_ledger.register_or_verify_wave(env_lease, device_id="mobile", now_ms=self.fake_now_ms, source="endpoint")
         cmds: list[dict[str, Any]] = []
@@ -836,14 +836,18 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
             self.state,
             "d-env-1",
             {
-                "v": 2,
+                "v": 3,
                 "alg": "ECDSA-P256+AES-256-GCM",
+                "target_slot": "mobile",
+                "target_nickname": "s25",
+                "steps_sha256": env_lease["steps_sha256"],
                 "ciphertext_b64": "AAAA",
                 "sig_b64": "BBBB",
                 "campaign_lease": env_lease,
             },
         )
         self.assertEqual(d_env["status"], "completed")
+        self.assertTrue(self.state.passthrough_campaign_ledger.has_active_lease("r2-drive-env"))
 
         # M-3: Drive item_groups pre-validates before consuming wave 0
         bad_ig_lease = _make_test_campaign_lease("r2-bad-ig", [{"item_id": "x", "steps": [{"cmd": "ping", "shell": "id"}]}], now_ms=self.fake_now_ms)

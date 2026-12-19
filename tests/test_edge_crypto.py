@@ -1184,6 +1184,116 @@ class HttpRedirectHardeningTests(unittest.TestCase):
         self.assertNotEqual(relay._url_origin("https://example.com/a"), relay._url_origin("http://example.com/a"))
         self.assertNotEqual(relay._url_origin("https://example.com:8443/a"), relay._url_origin("https://example.com/a"))
 
+    def test_issue_19_edge_crypto_and_ledger_strictness(self) -> None:
+        self.assertFalse(relay._safe_digest_equal(None, "abc"))
+        self.assertFalse(relay._safe_digest_equal("abc", 123))
+        self.assertFalse(relay._safe_digest_equal("\ud800", "\ud800"))
+
+        # assert-justified: v2 canonical AAD uses ensure_ascii=True so surrogates escape to valid ASCII JSON
+        v2_aad = relay._build_canonical_aad_v2_stdlib(
+            v=2,
+            alg=relay._ENVELOPE_ALG,
+            kid="a" * 64,
+            owner_hash="",
+            session_id="s",
+            task_id="\ud800",
+            issued_at_ms=NOW_MS,
+            expires_at_ms=NOW_MS + 1000,
+            seq=1,
+            nonce_b64="AAAAAAAAAAAAAAAAAAAAAA==",
+        )
+        self.assertIn(b"\\ud800", v2_aad)
+        with self.assertRaises(ValueError):
+            relay._build_canonical_aad_v3_stdlib(
+                v=3,
+                alg=relay._ENVELOPE_ALG,
+                kid="a" * 64,
+                owner_hash="",
+                target_nickname="rog",
+                target_slot="desktop",
+                target_device_spki_sha256="b" * 64,
+                steps_sha256="c" * 64,
+                batch_preauthorized=False,
+                session_id="s",
+                task_id="\ud800",
+                issued_at_ms=NOW_MS,
+                expires_at_ms=NOW_MS + 1000,
+                seq=1,
+                nonce_b64="AAAAAAAAAAAAAAAAAAAAAA==",
+            )
+
+        with self.assertRaises(ValueError):
+            relay._opt_strict_phase({"phase": "INVALID_PHASE"})
+
+        # owner_hash: null rejected on both v2 and v3 edge verifiers.
+        for fn, base in (
+            (relay._verify_envelope_v2_sig_only_stdlib, ENV_V2),
+            (relay._verify_envelope_v3_sig_only_stdlib, ENV_V3),
+        ):
+            bad = _clone(base)
+            bad["owner_hash"] = None
+            with self.subTest(verifier=fn.__name__):
+                with self.assertRaises(ValueError):
+                    fn(bad, SPKI_B64, "", now_ms=NOW_MS)
+
+        base_lease = {
+            "campaign_id": "strict-19",
+            "plan_digest_sha256": "a" * 64,
+            "steps_sha256": "b" * 64,
+            "issued_at_ms": NOW_MS - 1000,
+            "expires_at_ms": NOW_MS + 60_000,
+            "wave_index": 0,
+            "max_waves": 3,
+            "max_approval_budget": 1,
+            "approvals_consumed": 1,
+            "mid_run_approval_policy": "FORBIDDEN",
+            "post_run_approval_policy": "FORBIDDEN",
+            "unexpected_policy": "SKIP_AND_DEFER_TO_END_REPORT",
+        }
+        exp_ms = relay._validate_campaign_lease_header_stdlib(
+            _clone(base_lease), "EXECUTE_SILENTLY", env_steps_sha256="b" * 64, now_ms=NOW_MS
+        )
+        self.assertEqual(exp_ms, base_lease["expires_at_ms"])
+
+        for label, patch in (
+            ("neg_issued", {"issued_at_ms": -1}),
+            ("bad_schema_ver", {"schema_version": 123}),
+        ):
+            with self.subTest(case=label):
+                with self.assertRaises(ValueError):
+                    relay._validate_campaign_lease_header_stdlib(
+                        {**_clone(base_lease), **patch},
+                        "EXECUTE_SILENTLY",
+                        env_steps_sha256="b" * 64,
+                        now_ms=NOW_MS,
+                    )
+
+        # Envelope expires_at_ms cannot exceed campaign_lease.expires_at_ms.
+        env_v3_over = _clone(ENV_V3)
+        env_v3_over["campaign_lease"] = {
+            **_clone(base_lease),
+            "steps_sha256": env_v3_over["steps_sha256"],
+            "expires_at_ms": env_v3_over["expires_at_ms"] - 1,
+        }
+        with self.assertRaises(ValueError) as over_ctx:
+            relay._verify_envelope_v3_sig_only_stdlib(env_v3_over, SPKI_B64, OWNER_HASH, now_ms=NOW_MS)
+        self.assertIn("exceeds CampaignApprovalLease expires_at_ms", str(over_ctx.exception))
+
+        ledger = relay.CampaignLeaseLedger()
+        with self.assertRaises(ValueError):
+            ledger.register_or_verify_wave({**_clone(base_lease), "unexpected_policy": "ABORT"}, now_ms=NOW_MS)
+        with self.assertRaises(ValueError):
+            ledger.register_or_verify_wave({**_clone(base_lease), "schema_version": 123}, now_ms=NOW_MS)
+        with self.assertRaises(ValueError):
+            ledger.register_or_verify_wave({**_clone(base_lease), "issued_at_ms": -1}, now_ms=NOW_MS)
+        ledger.register_or_verify_wave(_clone(base_lease), now_ms=NOW_MS, source="batch")
+        with self.assertRaises(relay.CampaignBudgetConflictError):
+            ledger.register_or_verify_wave(
+                {**_clone(base_lease), "wave_index": 1, "steps_sha256": ""},
+                now_ms=NOW_MS,
+                source="batch",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -50,15 +50,19 @@ Zero-dependency Python 3.11+ `asyncio` WebSocket & HTTPS relay for **ChaosContro
 ## Routing & Hardening Notes
 
 - **Desktop Direct WS Routing (`target_slot="desktop"`):** Applies to blind `ChaosEnvelope v3` (`v2` always routes to `mobile`) and requires an active authenticated desktop WebSocket (`is_desktop_ws_online()`). Heartbeat-only desktop presence (`POST /devices/heartbeat`) returns `503` on `/rpc` and `/batch` (and an error result on Drive tasks). In-flight RPCs are bound to the originating `(writer, slot)` pair; `desktop_task_lock` isolates `/batch` and Drive desktop dispatches from mobile `task_lock` runs (`/rpc` sends concurrently per writer lock).
+- **Passthrough Ledger Isolation:** When `OWNER_ECDSA_SPKI_B64` is unset (`passthrough=True`), unverified blind envelopes register/verify against `state.passthrough_campaign_ledger` rather than `state.campaign_ledger` so unverified traffic cannot pollute or evict verified campaign slots.
+- **Blind Batch Timeout Budget & Partial Diagnostics:** Blind `POST /batch` and Drive envelope dispatches accept a strictly validated, finite, positive `timeout_ms` budget (outer wrapper or envelope, rejecting conflicts, booleans, non-finite, or `<= 0` values) clamped to `[1.0, 60.0]s` without mutating the signed envelope or breaking zero-knowledge blindness. On Drive, post-admission step failures (`steps_executed > 0` or non-empty `results` with `ok: false` and no top-level `error`) report accurate `v2`/`v3` execution-failure summaries and preserve `steps_executed` and `output` rather than reporting cryptographic rejection.
 - **Fail-Closed Lease Ledger (`CampaignLeaseLedger`):** Tracks active unexpired leases up to `CHAOS_MAX_CAMPAIGN_LEASES` (`16..4096`, default `512`). When full, lease registration and verification fail closed with `503 CAMPAIGN_LEDGER_FULL` instead of evicting live approvals.
 - **Persistence & Async `os.fsync()` Offload:** `save_devices_state_async()` snapshots device metadata under sequence numbers, coalesces stale flushes, writes a `0o600` temp file with `os.fsync()` and atomic `os.replace()` via `asyncio.to_thread()` so disk syncs do not stall the event loop. Set `CHAOS_DEVICES_STATE_FILE` onto a Render persistent disk if device nicknames/disconnect flags must persist across free-tier restarts.
 - **Pre-Auth WS/HTTP DoS Caps:** Pre-auth WebSocket frames are capped at `4096` bytes (`15s` auth timeout; `2s` in the reserved lane). HTTP request lines/headers are capped at `16 KiB` total and `128` header lines (`414`/`431`), and total concurrent sockets are capped by `CHAOS_MAX_ACTIVE_CONNECTIONS` (`8..1024`, default `128`) with a reserved lane (`max(2, min(8, cap // 4))`, `1.5s` header timeout, pre-auth WS sub-cap `max(1, reserved // 2)`) that preserves headroom for `/` & `/healthz` probes, valid `/ws` upgrades, and Bearer-authenticated HTTP (note: long-running Bearer requests share that lane, and authenticated WS sockets deduct from general-lane capacity).
 - **Redirect Credential Hardening:** Outbound HTTP calls reject non-HTTP(S) schemes, URL userinfo, HTTPS downgrades, and cross-origin redirects (`_SafeRedirectHandler`) so bearer tokens and OAuth credentials are never forwarded across origins.
 
-## Standalone Contract & Tests
+## Standalone Contract, Cross-Repo Sync & Tests
+
+Before reconciling changes between this repository and `AutomatestHQ/chaos-control/relay-server/chaos_control_relay.py`, treat the intended change owner as the single source of truth for that edit and run the drift check with `--include-private` so private helper and inline AST body changes cannot pass unnoticed. Keep `CHAOS_STRICT_WS_RECONNECT` defaulting to `false` until the coordinated Android `?reconnect=1` rollout lands.
 
 ```bash
 python3 scripts/check_relay_parity.py
-python3 scripts/check_relay_parity.py --upstream <path> --all-symbols
+python3 scripts/check_relay_parity.py --upstream <path> --all-symbols --include-private
 python3 -m unittest discover -s tests -v
 ```

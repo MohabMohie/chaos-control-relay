@@ -858,16 +858,21 @@ class DesktopRoutingAndWsReconnectTests(unittest.IsolatedAsyncioTestCase):
                 }
                 if mode == "rpc":
                     with mock.patch.object(
+                        self.state.passthrough_campaign_ledger,
+                        "verify_active_step_lease",
+                        wraps=self.state.passthrough_campaign_ledger.verify_active_step_lease,
+                    ) as verify_spy, mock.patch.object(
                         self.state.campaign_ledger,
                         "verify_active_step_lease",
                         wraps=self.state.campaign_ledger.verify_active_step_lease,
-                    ) as verify_spy:
+                    ) as real_spy:
                         code, body = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}/rpc", env_desk)
                     self.assertEqual(code, 200)
                     self.assertIs(body.get("ok"), True)
                     self.assertEqual(body.get("slot"), "desktop")
                     self.assertEqual(verify_spy.call_count, 1)
                     self.assertEqual(verify_spy.call_args.kwargs.get("device_id"), "desktop")
+                    self.assertEqual(real_spy.call_count, 0)
                 elif mode == "batch":
                     code, body = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}/batch", env_desk)
                     self.assertEqual(code, 200)
@@ -881,10 +886,12 @@ class DesktopRoutingAndWsReconnectTests(unittest.IsolatedAsyncioTestCase):
                     self.state.campaign_ledger._entries[("mobile", cid)]["plan_digest_sha256"],
                     l_mob["plan_digest_sha256"],
                 )
-                self.assertEqual(
-                    self.state.campaign_ledger._entries[("desktop", cid)]["plan_digest_sha256"],
-                    l_desk["plan_digest_sha256"],
-                )
+                self.assertNotIn(("desktop", cid), self.state.campaign_ledger._entries)
+                if mode in ("batch", "drive"):
+                    self.assertEqual(
+                        self.state.passthrough_campaign_ledger._entries[("desktop", cid)]["plan_digest_sha256"],
+                        l_desk["plan_digest_sha256"],
+                    )
 
     async def _exercise_reconnect_slot(self, slot: str) -> bool:
         is_online = (
@@ -1186,6 +1193,170 @@ class DesktopRoutingAndWsReconnectTests(unittest.IsolatedAsyncioTestCase):
             del mob_r
             mob_w.close()
             await mob_w.wait_closed()
+
+    async def test_drive_blind_envelope_error_semantics_and_safe_steps_executed(self) -> None:
+        env_v3_mob = _clone(ENV_V3)
+        env_v3_mob["target_slot"] = "mobile"
+        cases = (
+            ("desk_reject_0", ENV_V3_DESK, {"ok": False, "steps_executed": 0}, "Sealed desktop rejected ChaosEnvelope v3.", 0),
+            (
+                "desk_step_fail_2",
+                ENV_V3_DESK,
+                {"ok": False, "steps_executed": 2, "results": [{"ok": True}, {"ok": False}]},
+                "Sealed desktop executed ChaosEnvelope v3 with step failure(s) (steps_executed=2).",
+                2,
+            ),
+            (
+                "desk_results_no_count",
+                ENV_V3_DESK,
+                {"ok": False, "results": [{"ok": True}]},
+                "Sealed desktop executed ChaosEnvelope v3 with step failure(s) (steps_executed=0).",
+                0,
+            ),
+            ("desk_explicit_err", ENV_V3_DESK, {"ok": False, "error": "boom", "steps_executed": 1}, "boom", 1),
+            ("mob_v2_reject", ENV_V2, {"ok": False, "steps_executed": 0}, "Sealed phone rejected ChaosEnvelope v2.", 0),
+            ("mob_v3_reject", env_v3_mob, {"ok": False, "steps_executed": 0}, "Sealed phone rejected ChaosEnvelope v3.", 0),
+            (
+                "mob_v3_step_fail",
+                env_v3_mob,
+                {"ok": False, "steps_executed": 3},
+                "Sealed phone executed ChaosEnvelope v3 with step failure(s) (steps_executed=3).",
+                3,
+            ),
+            ("malformed_none", ENV_V3_DESK, {"ok": False, "steps_executed": None}, "Sealed desktop rejected ChaosEnvelope v3.", 0),
+            ("malformed_bool", ENV_V3_DESK, {"ok": False, "steps_executed": True}, "Sealed desktop rejected ChaosEnvelope v3.", 0),
+            ("malformed_str", ENV_V3_DESK, {"ok": False, "steps_executed": "bad"}, "Sealed desktop rejected ChaosEnvelope v3.", 0),
+            ("malformed_neg", ENV_V3_DESK, {"ok": False, "steps_executed": -2}, "Sealed desktop rejected ChaosEnvelope v3.", 0),
+            ("ok_missing_steps", ENV_V3_DESK, {"ok": True}, "Executed blind E2EE ChaosEnvelope v3 on sealed desktop.", 1),
+        )
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OWNER_ECDSA_SPKI_B64", None)
+            os.environ.pop("CHAOS_EXPECTED_OWNER_HASH", None)
+            for label, env_doc, slot_reply, expected_summary, expected_steps in cases:
+                with self.subTest(case=label):
+                    self.state.passthrough_campaign_ledger = relay.CampaignLeaseLedger()
+                    with (
+                        mock.patch.object(self.state, "is_desktop_ws_online", return_value=True),
+                        mock.patch.object(self.state, "is_mobile_online", return_value=True),
+                        mock.patch.object(relay, "send_slot_action", new=mock.AsyncMock(return_value=slot_reply)),
+                    ):
+                        res = await relay._execute_drive_task_payload(self.state, f"e18-{label}", _clone(env_doc))
+                    self.assertEqual(res["summary"], expected_summary)
+                    self.assertEqual(res["steps_executed"], expected_steps)
+                    self.assertEqual(res["output"], slot_reply)
+                    if "step_fail" in label:
+                        self.assertNotIn("rejected", res["summary"].lower())
+
+    async def test_blind_batch_timeout_budget_and_partial_diagnostics(self) -> None:
+        env_v3_mob = {**_clone(ENV_V3), "target_slot": "mobile"}
+        partial_reply = {
+            "ok": False,
+            "error": "batch deadline exceeded",
+            "steps_executed": 3,
+            "results": [{"ok": True}, {"ok": True}, {"ok": False, "error": "timeout"}],
+        }
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OWNER_ECDSA_SPKI_B64", None)
+            os.environ.pop("CHAOS_EXPECTED_OWNER_HASH", None)
+
+            for slot, env_doc in (("desktop", ENV_V3_DESK), ("mobile", env_v3_mob)):
+                self.state.passthrough_campaign_ledger = relay.CampaignLeaseLedger()
+                seen_calls: list[tuple[str, dict[str, Any], float, float]] = []
+
+                async def _fake_send(_st: Any, tgt: str, payload: dict[str, Any], timeout_s: float = 20.0, max_timeout_s: float = 60.0) -> dict[str, Any]:
+                    seen_calls.append((tgt, payload, timeout_s, max_timeout_s))
+                    return partial_reply
+
+                with (
+                    mock.patch.object(self.state, "is_desktop_ws_online", return_value=True),
+                    mock.patch.object(self.state, "is_mobile_online", return_value=True),
+                    mock.patch.object(relay, "send_slot_action", side_effect=_fake_send),
+                ):
+                    code, b_res = await asyncio.to_thread(
+                        _http_call,
+                        "POST",
+                        f"{self.base_url}/batch",
+                        {"chaos_envelope_v3": _clone(env_doc), "timeout_ms": 45000},
+                    )
+                    self.assertEqual(code, 200)
+                    self.assertEqual(b_res, partial_reply)
+
+                    self.state.passthrough_campaign_ledger = relay.CampaignLeaseLedger()
+                    d_res = await relay._execute_drive_task_payload(
+                        self.state,
+                        f"t20-{slot}",
+                        {"chaos_envelope_v3": _clone(env_doc), "timeout_ms": 90000},
+                    )
+                    self.assertEqual(d_res["status"], "error")
+                    self.assertEqual(d_res["steps_executed"], 3)
+                    self.assertEqual(d_res["output"], partial_reply)
+
+                self.assertEqual(seen_calls[0][0], slot)
+                self.assertNotIn("timeout_ms", seen_calls[0][1])
+                self.assertEqual(seen_calls[0][2], 45.0)
+                self.assertEqual(seen_calls[0][3], 60.0)
+                self.assertEqual(seen_calls[1][2], 60.0)
+                self.assertEqual(seen_calls[1][3], 60.0)
+
+            for bad_tm in (True, False, None, 0, -100, "45000", "bad", 10**400):
+                with self.subTest(bad_timeout_ms=bad_tm):
+                    c_bad, _ = await asyncio.to_thread(
+                        _http_call,
+                        "POST",
+                        f"{self.base_url}/batch",
+                        {"chaos_envelope_v3": _clone(ENV_V3_DESK), "timeout_ms": bad_tm},
+                    )
+                    self.assertEqual(c_bad, 400)
+                    d_bad = await relay._execute_drive_task_payload(
+                        self.state,
+                        "t20-bad",
+                        {"chaos_envelope_v3": _clone(ENV_V3_DESK), "timeout_ms": bad_tm},
+                    )
+                    self.assertEqual(d_bad["status"], "error")
+
+            for non_finite in (float("nan"), float("inf"), float("-inf")):
+                with self.subTest(non_finite_timeout_ms=non_finite):
+                    with self.assertRaises(ValueError):
+                        relay._parse_blind_batch_timeout_s(
+                            {"chaos_envelope_v3": _clone(ENV_V3_DESK), "timeout_ms": non_finite},
+                            ENV_V3_DESK,
+                        )
+
+            # Envelope-only timeout_ms honored without outer wrapper override.
+            env_only_s = relay._parse_blind_batch_timeout_s(
+                {"chaos_envelope_v3": {**_clone(ENV_V3_DESK), "timeout_ms": 42_000}},
+                {**_clone(ENV_V3_DESK), "timeout_ms": 42_000},
+            )
+            self.assertEqual(env_only_s, 42.0)
+
+            # Conflicting outer vs envelope timeout_ms rejected.
+            c_conf, _ = await asyncio.to_thread(
+                _http_call,
+                "POST",
+                f"{self.base_url}/batch",
+                {"chaos_envelope_v3": {**_clone(ENV_V3_DESK), "timeout_ms": 35000}, "timeout_ms": 45000},
+            )
+            self.assertEqual(c_conf, 400)
+
+        # Health probe contract intact.
+        c_hz, _ = await asyncio.to_thread(_http_call, "GET", f"{self.base_url}/healthz", None, token=None)
+        self.assertEqual(c_hz, 200)
+        c_h, _ = await asyncio.to_thread(_http_call, "GET", f"{self.base_url}/health", None, token=None)
+        self.assertEqual(c_h, 401)
+
+        # Relay-side RPC timeout reports timed_out + error_code.
+        r_m, w_m, _ = await self._connect_ws("mobile")
+        try:
+            await _wait_until(self.state.is_mobile_online)
+            with mock.patch("asyncio.wait_for", side_effect=asyncio.TimeoutError()):
+                t_res = await relay.send_slot_action(self.state, "mobile", {"cmd": "ping"}, timeout_s=2.0)
+            self.assertIs(t_res["ok"], False)
+            self.assertIs(t_res["timed_out"], True)
+            self.assertEqual(t_res["error_code"], "RPC_TIMEOUT")
+        finally:
+            del r_m
+            w_m.close()
+            await w_m.wait_closed()
 
 
 if __name__ == "__main__":
