@@ -863,15 +863,16 @@ class LedgerDosAndStrictnessTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_r5_non_canonical_container_keys_rejected_on_batch_and_drive(self) -> None:
         cases = (
-            ("batch_item_groups_ws", {" Item_Groups ": []}),
-            ("batch_steps_upper_bad", {"steps": [{"cmd": "ping"}], "STEPS": "bad"}),
-            ("batch_missing_steps", {}),
+            ("batch_item_groups_ws", {" Item_Groups ": [], "steps": []}, "Non-canonical container key"),
+            ("batch_steps_upper_bad", {"steps": [{"cmd": "ping"}], "STEPS": "bad"}, "Non-canonical container key"),
+            ("batch_missing_steps", {}, "'steps' must be a JSON array."),
         )
-        for label, body in cases:
+        for label, body, expected_msg in cases:
             with self.subTest(case=label):
                 code, resp = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}/batch", body)
                 self.assertEqual(code, 400)
                 self.assertEqual(resp.get("error_code"), "PAYLOAD_INVALID")
+                self.assertIn(expected_msg, str(resp.get("error", "")))
 
         _r_mob, w_mob = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=b"r5-drv-key-00001")
         try:
@@ -885,6 +886,7 @@ class LedgerDosAndStrictnessTests(unittest.IsolatedAsyncioTestCase):
                     res = await relay._execute_drive_task_payload(self.state, f"r5-{label}", doc)
                     self.assertEqual(res.get("status"), "error")
                     self.assertEqual(res.get("error_code"), "PAYLOAD_INVALID")
+                    self.assertIn("Non-canonical container key", str(res.get("summary", "")))
         finally:
             w_mob.close()
             await w_mob.wait_closed()

@@ -1255,6 +1255,7 @@ class AsyncIoAndPerfTests(unittest.IsolatedAsyncioTestCase):
                 == "old-mob"
             )
             saved = json.loads(self.state_file.read_text(encoding="utf-8"))["devices"]["mobile"]
+            self.assertTrue(hook_hit)
             self.assertIs(saved["disconnected_by_user"], True)
             self.assertEqual(saved["device_id"], "old-mob")
         finally:
@@ -1296,6 +1297,44 @@ class AsyncIoAndPerfTests(unittest.IsolatedAsyncioTestCase):
             # Final reserved slot stays free for /healthz.
             raw_hz = await _raw_http_send("127.0.0.1", self.port, b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
             self.assertTrue(raw_hz.startswith(b"HTTP/1.1 200"), f"got {raw_hz[:64]!r}")
+            await _wait_until(lambda: self.state._active_connections == 7)
+
+            # TOCTOU check: stalled-header WS entered before promotion must recompute general_cap.
+            w_prom.close()
+            await w_prom.wait_closed()
+            w_prom = None
+            await _wait_until(lambda: self.state._active_authed_ws == 0 and self.state._active_connections == 6)
+
+            self.state._max_connections = 12  # reserved=3, general=9, reserved_ws_cap=1
+            for _ in range(3):
+                held.append(await asyncio.open_connection("127.0.0.1", self.port))
+            await _wait_until(lambda: self.state._active_general_connections == 9)
+
+            r_toctou, w_toctou = await asyncio.open_connection("127.0.0.1", self.port)
+            try:
+                # Enter reserved lane with stale general_cap=9 and pause before final CRLF.
+                w_toctou.write(
+                    b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                    b"Sec-WebSocket-Key: cjUtdG9jdG91LXdzLXAxIQ==\r\n"
+                )
+                await w_toctou.drain()
+                await _wait_until(lambda: self.state._active_connections == 10)
+                # Promote a second reserved-lane WS while r_toctou is still waiting on headers.
+                _r_p2, w_prom = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=b"r5-toctou-prom01")
+                await _wait_until(lambda: self.state._active_authed_ws == 1 and self.state._active_connections == 11)
+                # Now finish r_toctou headers: fresh general_cap=8 -> overflow=1 -> reserved_ws_cap=0 -> 503!
+                w_toctou.write(b"\r\n")
+                await w_toctou.drain()
+                raw_toctou = await asyncio.wait_for(r_toctou.read(), timeout=2.0)
+                self.assertTrue(raw_toctou.startswith(b"HTTP/1.1 503"), f"got {raw_toctou[:64]!r}")
+            finally:
+                w_toctou.close()
+                await w_toctou.wait_closed()
+            await _wait_until(lambda: self.state._active_connections == 10)
+            raw_hz_toctou = await _raw_http_send(
+                "127.0.0.1", self.port, b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            )
+            self.assertTrue(raw_hz_toctou.startswith(b"HTTP/1.1 200"), f"got {raw_hz_toctou[:64]!r}")
         finally:
             if w_prom is not None:
                 w_prom.close()

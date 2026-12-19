@@ -4361,6 +4361,7 @@ async def _handle_ws(
     )
     authed = False
     auth_committed = False
+    needs_resave = False
     pending_save: tuple[int, bytes] | None = None
     preauth_pings = 0
     preauth_pongs = 0
@@ -4565,7 +4566,6 @@ async def _handle_ws(
                 pre_disc_epoch = 0
                 eff_nick = ""
                 candidate_slot_snap: dict[str, Any] | None = None
-                pending_save: tuple[int, bytes] | None = None
                 writer_lock: asyncio.Lock | None = None
                 async with state.write_lock:
                     was_disconnected = bool(state.devices[ws_slot].get("disconnected_by_user", False))
@@ -4713,6 +4713,7 @@ async def _handle_ws(
                     if writer_lock is not None:
                         writer_lock.release()
                     if needs_resave:
+                        needs_resave = False
                         _track_bg_task(state, asyncio.create_task(state.save_devices_state_async()))
             elif mtype == "device_hello" and authed:
                 hello_slot = str(msg.get("slot") or ws_slot or "mobile").strip().lower()
@@ -4776,7 +4777,8 @@ async def _handle_ws(
     except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError, ValueError):
         pass
     finally:
-        if pending_save is not None and not auth_committed:
+        if (pending_save is not None and not auth_committed) or needs_resave:
+            needs_resave = False
             _track_bg_task(state, asyncio.create_task(state.save_devices_state_async()))
         if state.phone_writer is writer:
             state.phone_writer = None
@@ -5316,7 +5318,9 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             except ValueError:
                 key_ok = False
             if in_reserved_lane:
-                general_overflow = max(0, state._active_general_connections - general_cap)
+                # Recompute after header-read awaits so concurrent WS promotions are reflected.
+                current_general_cap = max(0, state._max_connections - reserved_cap - state._active_authed_ws)
+                general_overflow = max(0, state._active_general_connections - current_general_cap)
                 reserved_ws_cap = max(1, reserved_cap // 2) - general_overflow
                 if method != "GET" or not key_ok or state._active_reserved_preauth_ws >= reserved_ws_cap:
                     await _send_http_json(
