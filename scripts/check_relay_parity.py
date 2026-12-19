@@ -190,12 +190,25 @@ def analyze_relay(path: Path) -> dict[str, Any]:
     }
 
 
+def _is_constant_name(name: str) -> bool:
+    stripped = name.lstrip("_")
+    return bool(stripped) and stripped == stripped.upper() and any(ch.isalpha() for ch in stripped)
+
+
 def _compute_symbol_digests(tree: ast.Module) -> dict[str, str]:
     digests: dict[str, str] = {}
     for stmt in tree.body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             dumped = ast.dump(stmt, include_attributes=False).encode("utf-8")
             digests[stmt.name] = hashlib.sha256(dumped).hexdigest()
+        elif isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name) and _is_constant_name(target.id):
+                    dumped = ast.dump(stmt, include_attributes=False).encode("utf-8")
+                    digests[target.id] = hashlib.sha256(dumped).hexdigest()
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and _is_constant_name(stmt.target.id):
+            dumped = ast.dump(stmt, include_attributes=False).encode("utf-8")
+            digests[stmt.target.id] = hashlib.sha256(dumped).hexdigest()
     return digests
 
 

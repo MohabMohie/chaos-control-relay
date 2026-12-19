@@ -2126,6 +2126,7 @@ def _verify_plaintext_rpc_step_digest(
 
 
 def _validate_plaintext_container_keys(doc: dict[str, Any], label: str, *, require_list_steps: bool = False) -> None:
+    seen_containers: list[str] = []
     for k, v in doc.items():
         ks = str(k)
         kn = ks.strip().lower()
@@ -2135,10 +2136,15 @@ def _validate_plaintext_container_keys(doc: dict[str, Any], label: str, *, requi
             raise ValueError(f"PAYLOAD_INVALID: Unsupported 'waves' container on {label}.")
         if ks != kn:
             raise ValueError(f"PAYLOAD_INVALID: Non-canonical container key {ks!r} on {label}.")
+        seen_containers.append(kn)
         if kn == "item_groups" and not isinstance(v, list):
             raise ValueError("PAYLOAD_INVALID: 'item_groups' must be a JSON array.")
         if kn == "steps" and require_list_steps and not isinstance(v, list):
             raise ValueError("PAYLOAD_INVALID: 'steps' must be a JSON array.")
+    if len(seen_containers) > 1 or (any(str(k).strip().lower() == "cmd" for k in doc.keys()) and seen_containers):
+        raise ValueError(
+            f"PAYLOAD_INVALID: {label} cannot mix 'cmd' with container key(s) {seen_containers}."
+        )
 
 
 def _reject_nested_containers_in_doc(doc: dict[str, Any], label: str = "payload") -> None:
@@ -2210,17 +2216,18 @@ def _verify_plaintext_lease_digests(
     lease_obj: dict[str, Any],
 ) -> None:
     """Verify steps_sha256 (and plan_digest_sha256 when approved_items given) on plaintext /batch or Drive tasks."""
-    containers = [k for k in ("steps", "item_groups", "waves") if doc.get(k) is not None]
-    if len(containers) > 1:
-        raise ValueError(f"STEPS_DIGEST_MISMATCH: payload cannot mix action containers {containers}")
-    if "cmd" in doc and ("item_groups" in doc or "waves" in doc):
-        raise ValueError("STEPS_DIGEST_MISMATCH: payload cannot mix top-level 'cmd' with 'item_groups' or 'waves'")
-    if doc.get("waves") is not None:
+    containers = [k for k in ("steps", "item_groups", "waves") if k in doc]
+    if len(containers) > 1 or ("cmd" in doc and containers):
+        mixed = ["cmd", *containers] if "cmd" in doc else containers
+        raise ValueError(f"STEPS_DIGEST_MISMATCH: payload cannot mix action containers {mixed}")
+    if "waves" in doc:
         raise ValueError("STEPS_DIGEST_MISMATCH: unsupported plaintext 'waves' container")
     lease_steps_sha = str(lease_obj.get("steps_sha256") or "").strip().lower()
     if not _HEX64_RE.fullmatch(lease_steps_sha):
         raise ValueError("STEPS_DIGEST_MISMATCH: campaign_lease requires 64-hex steps_sha256")
     if isinstance(doc.get("item_groups"), list):
+        if not doc["item_groups"]:
+            raise ValueError("PAYLOAD_INVALID: 'item_groups' must be a non-empty JSON array")
         if _chaos_crypto is not None:
             _chaos_crypto.validate_task_commands_v3({"item_groups": doc["item_groups"]}, "mobile")
             actual_steps_sha = _chaos_crypto.compute_steps_sha256({"item_groups": doc["item_groups"]})
@@ -2276,6 +2283,18 @@ def _resolve_envelope_session_id(outer: dict[str, Any], env_v2: dict[str, Any]) 
     return inner_sid or outer_sid
 
 
+def _validate_timeout_ms_s(raw: Any) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError("Invalid timeout_ms")
+    try:
+        ms = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Invalid timeout_ms") from exc
+    if not math.isfinite(ms) or ms <= 0:
+        raise ValueError("Invalid timeout_ms")
+    return ms / 1000.0
+
+
 def _parse_blind_batch_timeout_s(
     outer: dict[str, Any],
     env_v2: dict[str, Any],
@@ -2287,20 +2306,8 @@ def _parse_blind_batch_timeout_s(
     has_inner = "timeout_ms" in env_v2
     if not has_outer and not has_inner:
         return min(max_s, max(1.0, float(default_s)))
-
-    def _to_timeout_s(raw: Any) -> float:
-        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-            raise ValueError("Invalid timeout_ms")
-        try:
-            ms = float(raw)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError("Invalid timeout_ms") from exc
-        if not math.isfinite(ms) or ms <= 0:
-            raise ValueError("Invalid timeout_ms")
-        return ms / 1000.0
-
-    outer_s = _to_timeout_s(outer["timeout_ms"]) if has_outer else None
-    inner_s = _to_timeout_s(env_v2["timeout_ms"]) if has_inner else None
+    outer_s = _validate_timeout_ms_s(outer["timeout_ms"]) if has_outer else None
+    inner_s = _validate_timeout_ms_s(env_v2["timeout_ms"]) if has_inner else None
     if outer_s is not None and inner_s is not None and abs(outer_s - inner_s) > 1e-6:
         raise ValueError("Conflicting outer and envelope timeout_ms")
     chosen_s = inner_s if inner_s is not None else outer_s
@@ -2351,30 +2358,32 @@ def _reject_mixed_envelope_fields(outer: dict[str, Any], env_v2: dict[str, Any])
     if not is_chaos_envelope_v3(env_v2):
         if "campaign_lease" in inner_norm or "phase" in inner_norm:
             raise ValueError("ChaosEnvelope v2 cannot carry campaign_lease or phase")
-        if outer is not env_v2 and ("campaign_lease" in outer_norm or "phase" in outer_norm):
+        if "campaign_lease" in outer_norm or "phase" in outer_norm:
             raise ValueError("ChaosEnvelope v2 wrapper cannot carry campaign_lease or phase")
-    elif outer is not env_v2 and "campaign_lease" in outer_norm:
+    elif "campaign_lease" in outer_norm:
         raise ValueError("ChaosEnvelope v3 wrapper cannot carry unsigned outer campaign_lease")
 
 
 def _validate_envelope_wrapper_consistency(outer: dict[str, Any], env: dict[str, Any]) -> None:
     """Reject dual v2+v3 envelope wrappers and conflicting outer/envelope target_slot or phase."""
-    if outer.get("chaos_envelope_v2") is not None and outer.get("chaos_envelope_v3") is not None:
+    outer_by_norm = {str(k).strip().lower(): v for k, v in outer.items()}
+    env_by_norm = {str(k).strip().lower(): v for k, v in env.items()}
+    if outer_by_norm.get("chaos_envelope_v2") is not None and outer_by_norm.get("chaos_envelope_v3") is not None:
         raise ValueError("Cannot supply both chaos_envelope_v2 and chaos_envelope_v3")
     if outer is not env:
-        if "target_slot" in outer and outer["target_slot"] is not None:
-            raw_outer_slot = outer["target_slot"]
+        if "target_slot" in outer_by_norm and outer_by_norm["target_slot"] is not None:
+            raw_outer_slot = outer_by_norm["target_slot"]
             if not isinstance(raw_outer_slot, str):
                 raise ValueError("Conflicting outer and envelope target_slot")
             if raw_outer_slot.strip().lower() != _resolve_envelope_target_slot(env):
                 raise ValueError("Conflicting outer and envelope target_slot")
         if (
-            "phase" in outer
-            and outer["phase"] is not None
-            and "phase" in env
-            and env["phase"] is not None
+            "phase" in outer_by_norm
+            and outer_by_norm["phase"] is not None
+            and "phase" in env_by_norm
+            and env_by_norm["phase"] is not None
         ):
-            if str(outer["phase"]).strip().upper() != str(env["phase"]).strip().upper():
+            if str(outer_by_norm["phase"]).strip().upper() != str(env_by_norm["phase"]).strip().upper():
                 raise ValueError("Conflicting outer and envelope phase")
 
 
@@ -2431,8 +2440,9 @@ def _validate_phase0_relay_payload(payload: dict[str, Any], *, slot: str | None 
     if _chaos_crypto is not None:
         if payload_norm_keys.intersection({"cmd", "steps", "item_groups", "waves"}):
             try:
+                _reject_nested_containers_in_doc(payload, "Phase 0 payload")
                 _chaos_crypto.validate_phase0_investigate_steps(payload, slot=slot)
-            except _chaos_crypto.ReadOnlyViolationError as exc:
+            except (_chaos_crypto.ReadOnlyViolationError, ValueError) as exc:
                 raise Phase0MutationForbiddenError(str(exc)) from exc
         return
     if env_v2 is not None and not payload_norm_keys.intersection({"cmd", "steps"}):
@@ -2881,12 +2891,10 @@ async def send_slot_action(
         return {"ok": False, "error": disc_msg}
 
     eff_timeout = max(1.0, min(max_timeout_s, float(timeout_s)))
-    if "timeout_ms" in payload and not isinstance(payload["timeout_ms"], bool):
+    if "timeout_ms" in payload:
         try:
-            raw_timeout_s = float(payload["timeout_ms"]) / 1000.0
-            if math.isfinite(raw_timeout_s) and raw_timeout_s > 0:
-                eff_timeout = min(max_timeout_s, max(1.0, raw_timeout_s))
-        except (TypeError, ValueError, OverflowError):
+            eff_timeout = min(max_timeout_s, max(1.0, _validate_timeout_ms_s(payload["timeout_ms"])))
+        except ValueError:
             pass
 
     req_id = str(uuid.uuid4())
@@ -3704,7 +3712,7 @@ def _prevalidate_item_groups(item_groups: list[Any]) -> None:
         if _chaos_crypto is not None:
             try:
                 _chaos_crypto.validate_task_commands_v3({"item_groups": item_groups}, "mobile")
-            except _chaos_crypto.ReadOnlyViolationError as exc:
+            except (_chaos_crypto.ReadOnlyViolationError, ValueError) as exc:
                 raise Phase0MutationForbiddenError(str(exc)) from exc
         else:
             _fallback_validate_mobile_task({"item_groups": item_groups})
@@ -4046,6 +4054,20 @@ async def _execute_drive_task_payload(
             "completed_at": datetime.now(timezone.utc).isoformat(),
         }
 
+    norm_task_keys = {str(k).strip().lower() for k in task_doc.keys()}
+    if (
+        norm_task_keys.intersection({"chaos_envelope_v2", "chaos_envelope_v3"})
+        or task_doc.get("alg") == _ENVELOPE_ALG
+        or (not isinstance(task_doc.get("v"), bool) and task_doc.get("v") in (2, 3))
+        or str(task_doc.get("version") or "") in ("2.0", "3.0")
+    ):
+        return _drive_error_result(
+            task_id,
+            "ENVELOPE_MALFORMED: malformed or incomplete ChaosEnvelope payload",
+            error_code="ENVELOPE_MALFORMED",
+            include_approvals=True,
+        )
+
     if _require_e2ee_v2_enabled():
         return _drive_error_result(
             task_id,
@@ -4171,6 +4193,13 @@ async def _execute_drive_task_payload(
             include_approvals=True,
         )
     goal = str(task_doc.get("goal") or "").strip()
+    if not steps and not goal:
+        return _drive_error_result(
+            task_id,
+            "CWE78_CMD_REJECTED: task payload must contain an action or goal",
+            error_code="CWE78_CMD_REJECTED",
+            include_approvals=True,
+        )
     if goal and not steps and task_phase != "INVESTIGATE" and not isinstance(lease_doc, dict):
         return _drive_error_result(
             task_id,
@@ -5823,16 +5852,9 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     )
                     return
 
-            raw_timeout_ms = payload.get("timeout_ms", 15000)
-            if isinstance(raw_timeout_ms, bool):
-                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": "Invalid timeout_ms"})
-                return
             try:
-                parsed_timeout_ms = float(raw_timeout_ms)
-            except (TypeError, ValueError, OverflowError):
-                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": "Invalid timeout_ms"})
-                return
-            if not math.isfinite(parsed_timeout_ms):
+                timeout_s = min(30.0, max(3.0, _validate_timeout_ms_s(payload.get("timeout_ms", 15000))))
+            except ValueError:
                 await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": "Invalid timeout_ms"})
                 return
 
@@ -6003,7 +6025,6 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     return
                 action_payload = payload
 
-            timeout_s = min(30.0, max(3.0, parsed_timeout_ms / 1000.0))
             result = await send_slot_action(state, target_slot, action_payload, timeout_s=timeout_s, max_timeout_s=30.0)
             await _send_http_json(writer, 200, "OK", result)
             return

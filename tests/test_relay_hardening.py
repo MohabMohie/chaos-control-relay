@@ -827,7 +827,6 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
 
         # M-2: Drive blind E2EE v3 wave 0 succeeds and uses isolated passthrough ledger when SPKI unset
         env_lease = _make_test_campaign_lease("r2-drive-env", tap1, now_ms=self.fake_now_ms)
-        self.state.campaign_ledger.register_or_verify_wave(env_lease, device_id="mobile", now_ms=self.fake_now_ms, source="endpoint")
         cmds: list[dict[str, Any]] = []
         r1, w1 = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=b"r2-live-ws-key-1")
         self._spawn_phone_echo(r1, w1, cmds)
@@ -847,6 +846,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         self.assertEqual(d_env["status"], "completed")
+        self.assertFalse(self.state.campaign_ledger.has_active_lease("r2-drive-env"))
         self.assertTrue(self.state.passthrough_campaign_ledger.has_active_lease("r2-drive-env"))
 
         # M-3: Drive item_groups pre-validates before consuming wave 0

@@ -287,6 +287,7 @@ class RelayParityScriptTests(unittest.TestCase):
         self.assertFalse(any("extra non-private symbols" in item and "CampaignLeaseLedger" in item for item in req_report["drift"]))
 
         # --all-symbols without --upstream fails fast (exit code 2).
+        # assert-justified: deduplicating accidental copy; identical assertions live in test_include_private_reports_private_and_ast_body_drift
         err_no_up = io.StringIO()
         with contextlib.redirect_stderr(err_no_up):
             with self.assertRaises(SystemExit) as ctx:
@@ -309,6 +310,15 @@ class RelayParityScriptTests(unittest.TestCase):
         body_report = check_parity(REPO_RELAY, up_body, include_private=True)
         self.assertFalse(body_report["ok"])
         self.assertTrue(any("modified symbol definitions" in item and "_safe_digest_equal" in item for item in body_report["drift"]))
+
+        const_changed = self.repo_text.replace("MAX_BLIND_BATCH_TIMEOUT_S = 60.0", "MAX_BLIND_BATCH_TIMEOUT_S = 99.0", 1)
+        const_changed = const_changed.replace('frozenset({"cmd", "goal"})', 'frozenset({"cmd"})', 1)
+        up_const = self._write_py("upstream_const.py", const_changed)
+        self.assertTrue(check_parity(REPO_RELAY, up_const, all_symbols=True)["ok"])
+        const_report = check_parity(REPO_RELAY, up_const, include_private=True)
+        self.assertFalse(const_report["ok"])
+        self.assertTrue(any("MAX_BLIND_BATCH_TIMEOUT_S" in item for item in const_report["drift"]))
+        self.assertTrue(any("_DIRECT_ENVELOPE_DISALLOWED_KEYS" in item for item in const_report["drift"]))
 
         err_no_up = io.StringIO()
         with contextlib.redirect_stderr(err_no_up):
