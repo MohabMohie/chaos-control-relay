@@ -983,6 +983,91 @@ class LedgerDosAndStrictnessTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ConnectionError):
             await relay._send_ws_frames_locked(self.state, _ClosingWriter(), [(1, b"x")])  # type: ignore[arg-type]
 
+    async def test_cycle_2_drive_malformed_empty_mixing_and_timeout_strictness(self) -> None:
+        # Malformed envelope-shaped Drive docs and empty plaintext Drive docs fail closed.
+        for label, doc, expected_code in (
+            ("partial_v3", {"v": 3, "alg": relay._ENVELOPE_ALG, "ciphertext_b64": "AAAA"}, "ENVELOPE_MALFORMED"),
+            ("bad_wrapper", {"chaos_envelope_v3": {"v": 3}}, "ENVELOPE_MALFORMED"),
+            ("empty_doc", {}, "CWE78_CMD_REJECTED"),
+        ):
+            with self.subTest(drive_doc=label):
+                with mock.patch.object(self.state, "is_mobile_online", return_value=True):
+                    res = await relay._execute_drive_task_payload(self.state, f"c2-{label}", doc)
+                self.assertEqual(res["status"], "error")
+                self.assertEqual(res["error_code"], expected_code)
+
+        # Empty item_groups rejected at admission before wave-0 consumption.
+        empty_ig_lease = _make_test_campaign_lease("c2-empty-ig", [], now_ms=self.fake_now_ms)
+        # assert-justified: _execute_campaign_item_groups_async(state, [], ...) is supported directly by test_relay_hardening.py:882; admission rejects empty item_groups in _verify_plaintext_lease_digests and /batch
+        with self.assertRaises(ValueError):
+            relay._verify_plaintext_lease_digests({"item_groups": []}, empty_ig_lease)
+        with mock.patch.object(self.state, "is_mobile_online", return_value=True):
+            c_eig, b_eig = await asyncio.to_thread(
+                _http_call, "POST", f"{self.base_url}/batch", {"item_groups": [], "campaign_lease": empty_ig_lease}
+            )
+            self.assertEqual(c_eig, 403)
+            self.assertEqual(b_eig.get("error_code"), "STEPS_DIGEST_MISMATCH")
+            self.assertFalse(self.state.campaign_ledger.has_active_lease("c2-empty-ig"))
+
+        # Mixing cmd + steps and container + container produce accurate messages.
+        with self.assertRaises(ValueError) as mix_cmd_ctx:
+            relay._validate_plaintext_container_keys({"cmd": "ping", "steps": [{"cmd": "ping"}]}, "/batch")
+        self.assertIn("cannot mix 'cmd' with container", str(mix_cmd_ctx.exception))
+        with self.assertRaises(ValueError) as mix_two_ctx:
+            relay._validate_plaintext_container_keys({"steps": [], "item_groups": []}, "/batch")
+        self.assertNotIn("'cmd'", str(mix_two_ctx.exception))
+        self.assertIn("cannot mix container key(s)", str(mix_two_ctx.exception))
+        mix_lease = _make_test_campaign_lease("c2-mix", [{"cmd": "ping"}], now_ms=self.fake_now_ms)
+        with self.assertRaises(ValueError):
+            relay._verify_plaintext_lease_digests({"cmd": "ping", "steps": [{"cmd": "ping"}]}, mix_lease)
+        with self.assertRaises(ValueError):
+            relay._verify_plaintext_lease_digests({"CMD": "ping", "steps": [{"cmd": "ping"}]}, mix_lease)
+
+        # Case/whitespace-normalized wrapper consistency checks, including duplicate-key shadow bypasses.
+        for label, outer in (
+            ("dual_ws", {" Chaos_Envelope_V2 ": copy.deepcopy(ENV_V2), " Chaos_Envelope_V3 ": copy.deepcopy(ENV_V3)}),
+            ("dual_shadow", {" Chaos_Envelope_V2 ": copy.deepcopy(ENV_V2), "chaos_envelope_v2": None, "chaos_envelope_v3": copy.deepcopy(ENV_V3)}),
+            ("slot_ws", {"chaos_envelope_v3": copy.deepcopy(ENV_V3), " Target_Slot ": "desktop"}),
+            ("slot_shadow", {"chaos_envelope_v3": copy.deepcopy(ENV_V3), " Target_Slot ": "desktop", "target_slot": "mobile"}),
+            ("slot_none_shadow", {"chaos_envelope_v3": copy.deepcopy(ENV_V3), " Target_Slot ": "desktop", "target_slot": None}),
+            ("phase_ws", {"chaos_envelope_v3": copy.deepcopy(ENV_V3), " Phase ": "INVESTIGATE"}),
+            ("phase_outer_shadow", {"chaos_envelope_v3": copy.deepcopy(ENV_V3), " Phase ": "INVESTIGATE", "phase": "EXECUTE_SILENTLY"}),
+        ):
+            with self.subTest(wrapper=label):
+                with self.assertRaises(ValueError):
+                    relay._validate_envelope_wrapper_consistency(outer, ENV_V3)
+        with self.assertRaises(ValueError):
+            relay._validate_envelope_wrapper_consistency(
+                {"chaos_envelope_v3": copy.deepcopy(ENV_V3)},
+                {**copy.deepcopy(ENV_V3), " Phase ": "INVESTIGATE"},
+            )
+
+        # _validate_phase0_relay_payload rejects nested container when _chaos_crypto is present.
+        fake_crypto = mock.Mock()
+        fake_crypto.ReadOnlyViolationError = RuntimeError
+        with mock.patch.object(relay, "_chaos_crypto", fake_crypto):
+            with self.assertRaises(relay.Phase0MutationForbiddenError):
+                relay._validate_phase0_relay_payload({"steps": [{"cmd": "ping", "steps": []}]})
+        fake_crypto.validate_phase0_investigate_steps.assert_not_called()
+
+        # POST /rpc rejects str, bool, None, zero, negative timeout_ms, and outer/inner envelope mismatch.
+        for bad_tm in ("15000", True, None, 0, -5):
+            with self.subTest(rpc_timeout_ms=bad_tm):
+                code, _ = await asyncio.to_thread(
+                    _http_call, "POST", f"{self.base_url}/rpc", {"cmd": "ping", "timeout_ms": bad_tm}
+                )
+                self.assertEqual(code, 400)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OWNER_ECDSA_SPKI_B64", None)
+            os.environ.pop("CHAOS_EXPECTED_OWNER_HASH", None)
+            c_rpc_conf, _ = await asyncio.to_thread(
+                _http_call,
+                "POST",
+                f"{self.base_url}/rpc",
+                {"chaos_envelope_v3": {**copy.deepcopy(ENV_V3), "timeout_ms": 20_000}, "timeout_ms": 25_000},
+            )
+            self.assertEqual(c_rpc_conf, 400)
+
 
 if __name__ == "__main__":
     unittest.main()
