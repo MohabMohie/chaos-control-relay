@@ -40,6 +40,9 @@ class _DummyWriter:
     async def drain(self) -> None:
         return None
 
+    def close(self) -> None:
+        return None
+
 
 class PrintRenderDriveEnvTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -247,6 +250,31 @@ class RelayParityScriptTests(unittest.TestCase):
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                     rc = parity_main(["--relay", str(bad_relay)])
                 self.assertEqual(rc, 1)
+
+    def test_all_symbols_reports_non_private_deltas(self) -> None:
+        modified = self.repo_text + "\n\ndef extra_public_helper() -> None:\n    pass\n\ndef _ignored_private() -> None:\n    pass\n"
+        upstream = self._write_py("upstream_extra_sym.py", modified)
+        default_report = check_parity(REPO_RELAY, upstream)
+        self.assertTrue(default_report["ok"])
+        self.assertEqual(default_report["drift"], [])
+
+        all_report = check_parity(REPO_RELAY, upstream, all_symbols=True)
+        self.assertFalse(all_report["ok"])
+        self.assertEqual(all_report["status"], "drift")
+        self.assertTrue(any("missing non-private symbols" in item and "extra_public_helper" in item for item in all_report["drift"]))
+        self.assertFalse(any("_ignored_private" in item for item in all_report["drift"]))
+
+        extra_report = check_parity(upstream, REPO_RELAY, all_symbols=True)
+        self.assertFalse(extra_report["ok"])
+        self.assertTrue(any("extra non-private symbols" in item and "extra_public_helper" in item for item in extra_report["drift"]))
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = parity_main(["--relay", str(REPO_RELAY), "--upstream", str(upstream), "--all-symbols", "--json"])
+        self.assertEqual(rc, 1)
+        parsed = json.loads(out.getvalue())
+        self.assertEqual(parsed["status"], "drift")
 
     def test_missing_paths_return_exit_code_2(self) -> None:
         missing = self.tmp / "does_not_exist.py"
@@ -494,6 +522,89 @@ class RelaySweepAndDedupTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=1.0)
         self.assertTrue(task.cancelled())
         self.assertTrue(cancelled.is_set())
+
+    async def test_drive_sync_dirty_loop_coalesces_mid_upsert_trigger(self) -> None:
+        os.environ["GDRIVE_CLIENT_ID"] = "fake-client-id"
+        os.environ["GDRIVE_CLIENT_SECRET"] = "fake-client-secret"
+        os.environ["GDRIVE_REFRESH_TOKEN"] = "fake-refresh-token"
+        os.environ["GDRIVE_RESULTS_FOLDER_ID"] = "fake-results-folder"
+
+        upsert_calls: list[dict[str, Any]] = []
+        token_calls = 0
+
+        def _fake_token(*_args: Any) -> str:
+            nonlocal token_calls
+            token_calls += 1
+            return "fake-access-token"
+
+        def _fake_upsert(_token: str, _folder: str, payload: dict[str, Any]) -> None:
+            upsert_calls.append(payload)
+            if len(upsert_calls) == 1:
+                # Re-mark dirty while first upsert runs to trigger exactly one more loop iteration.
+                self.state._drive_sync_dirty = True
+
+        with (
+            mock.patch.object(self.state._drive_client, "get_access_token", side_effect=_fake_token),
+            mock.patch.object(self.state._drive_client, "upsert_devices_registry", side_effect=_fake_upsert),
+        ):
+            relay._schedule_drive_registry_sync(self.state)
+            sync_task = self.state._drive_sync_task
+            self.assertIsNotNone(sync_task)
+            assert sync_task is not None
+            await asyncio.wait_for(sync_task, timeout=2.0)
+
+        await _wait_until(lambda: len(self.state._bg_tasks) == 0)
+        self.assertEqual(token_calls, 2)
+        self.assertEqual(len(upsert_calls), 2)
+        self.assertFalse(self.state._drive_sync_dirty)
+        self.assertIsNone(self.state._drive_sync_task)
+
+    async def test_devices_rename_aborts_broadcast_on_concurrent_rename(self) -> None:
+        r_mob, w_mob = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=b"r4-ren-mob-k0001")
+        r_desk, w_desk, desk_nonce = await _ws_open_challenge(
+            "127.0.0.1", self.port, query="?slot=desktop&nickname=rog", key_bytes=b"r4-ren-desk-k001"
+        )
+        try:
+            desk_sig = hmac.new(TEST_SECRET.encode("utf-8"), desk_nonce.encode("utf-8"), hashlib.sha256).hexdigest()
+            w_desk.write(
+                _ws_client_frame(
+                    0x1,
+                    json.dumps({"type": "auth", "hmac": desk_sig, "slot": "desktop", "nickname": "rog"}).encode("utf-8"),
+                )
+            )
+            await w_desk.drain()
+            _, op_d, raw_d = await asyncio.wait_for(relay._ws_read_frame(r_desk), timeout=2.0)
+            self.assertEqual(op_d, 0x1)
+            self.assertEqual(json.loads(raw_d.decode("utf-8")).get("type"), "authed")
+            await _wait_until(lambda: self.state.is_mobile_online() and self.state.is_desktop_ws_online())
+            sent_targets: list[tuple[bool, str]] = []
+            orig_send = relay._send_ws_frame_locked
+
+            async def _spy_send(st: relay.RelayState, target_w: asyncio.StreamWriter, op: int, payload: bytes, **kw: Any) -> None:
+                msg = json.loads(payload.decode("utf-8"))
+                sent_targets.append((target_w is st.phone_writer, str(msg.get("nickname", ""))))
+                await orig_send(st, target_w, op, payload, **kw)
+                if len(sent_targets) == 1:
+                    # Simulate concurrent rename arriving between mobile and desktop broadcasts.
+                    st.devices["mobile"]["nickname"] = "s25-newer"
+
+            resp_writer = _DummyWriter()
+            with mock.patch.object(relay, "_send_ws_frame_locked", side_effect=_spy_send):
+                await relay._handle_devices_rename(
+                    self.state,
+                    {"slot": "mobile", "new_nickname": "s25-first"},
+                    resp_writer,  # type: ignore[arg-type]
+                )
+            self.assertEqual(sent_targets, [(True, "s25-first")])
+            raw_resp = b"".join(resp_writer.writes)
+            self.assertTrue(raw_resp.startswith(b"HTTP/1.1 200"))
+            body = json.loads(raw_resp.split(b"\r\n\r\n", 1)[1].decode("utf-8"))
+            self.assertEqual(body.get("nickname"), "s25-newer")
+        finally:
+            w_mob.close()
+            w_desk.close()
+            await w_mob.wait_closed()
+            await w_desk.wait_closed()
 
 
 if __name__ == "__main__":
