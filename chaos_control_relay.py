@@ -2360,7 +2360,7 @@ class RelayState:
             "paired": True,
             "status": "online" if mob_online else ("disconnected" if mob_disc else "offline"),
             "online": mob_online,
-            "ws_connected": self.phone_writer is not None,
+            "ws_connected": mob_online,
             "last_seen_ms": int(mob.get("last_seen_ms", 0) or 0),
             "disconnected_by_user": mob_disc,
             "device_id": str(mob.get("device_id") or ""),
@@ -2393,7 +2393,7 @@ class RelayState:
                 "paired": True,
                 "status": "online" if desk_online else ("disconnected" if desk_disc else "offline"),
                 "online": desk_online,
-                "ws_connected": self.desktop_writer is not None,
+                "ws_connected": self.is_desktop_ws_online(),
                 "last_seen_ms": int(desk.get("last_seen_ms", 0) or 0),
                 "disconnected_by_user": desk_disc,
                 "device_id": str(desk.get("device_id") or ""),
@@ -4018,12 +4018,26 @@ def _drive_credentials() -> tuple[str, str, str] | None:
     return None
 
 
-def _is_eligible_drive_file(f: Any, rejected: dict[str, None]) -> bool:
+def _is_eligible_drive_file(
+    f: Any,
+    rejected: dict[str, None],
+    *,
+    mobile_online: bool = True,
+    desktop_online: bool = True,
+) -> bool:
     if not isinstance(f, dict):
         return False
     file_id = str(f.get("id") or "").strip()
     file_name = str(f.get("name") or "").strip()
-    return bool(file_id and file_name and "DONE_" not in file_name and file_id not in rejected)
+    if not (file_id and file_name and "DONE_" not in file_name and file_id not in rejected):
+        return False
+    app_props = f.get("appProperties") if isinstance(f.get("appProperties"), dict) else {}
+    hinted_slot = str(app_props.get("target_slot") or "").strip().lower()
+    if hinted_slot == "desktop" and not desktop_online:
+        return False
+    if hinted_slot == "mobile" and not mobile_online:
+        return False
+    return True
 
 
 async def _sync_devices_registry_to_drive(state: RelayState) -> None:
@@ -4123,7 +4137,15 @@ async def process_drive_queue_once(
             if (
                 not page_token
                 or page_token in seen_tokens
-                or any(_is_eligible_drive_file(f, state._rejected_drive_files) for f in page_files)
+                or any(
+                    _is_eligible_drive_file(
+                        f,
+                        state._rejected_drive_files,
+                        mobile_online=state.is_mobile_online(),
+                        desktop_online=state.is_desktop_ws_online(),
+                    )
+                    for f in page_files
+                )
             ):
                 break
     else:
@@ -4139,14 +4161,8 @@ async def process_drive_queue_once(
         file_name = str(fmeta.get("name") or "").strip()
         if not file_id or not file_name or "DONE_" in file_name:
             continue
-        app_props = fmeta.get("appProperties") if isinstance(fmeta.get("appProperties"), dict) else {}
-        hinted_slot = str(app_props.get("target_slot") or "").strip().lower()
-        if hinted_slot == "desktop" and not state.is_desktop_ws_online():
-            continue
-        if hinted_slot == "mobile" and not state.is_mobile_online():
-            continue
 
-        # Fail-closed Single-Owner Drive Firewall BEFORE renaming or downloading untrusted files!
+        # Fail-closed Single-Owner Drive Firewall BEFORE skipping by hint, renaming, or downloading!
         try:
             if fmeta.get("shared") is not False or fmeta.get("ownedByMe") is not True:
                 raise DriveSingleOwnerError(
@@ -4179,6 +4195,14 @@ async def process_drive_queue_once(
             except Exception as upload_exc:
                 print(f"[drive_task_worker] upload error for '{file_name}': {upload_exc}", file=sys.stderr, flush=True)
             processed += 1
+            continue
+
+        # After firewall passes, leave files hinted for an offline slot unclaimed.
+        app_props = fmeta.get("appProperties") if isinstance(fmeta.get("appProperties"), dict) else {}
+        hinted_slot = str(app_props.get("target_slot") or "").strip().lower()
+        if hinted_slot == "desktop" and not state.is_desktop_ws_online():
+            continue
+        if hinted_slot == "mobile" and not state.is_mobile_online():
             continue
 
         # Single-claim guarantee: rename to DONE_<name> BEFORE downloading or executing.

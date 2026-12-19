@@ -1018,37 +1018,153 @@ class DesktopRoutingAndWsReconnectTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(by_slot0["mobile"]["ws_connected"], False)
         self.assertIs(by_slot0["desktop"]["ws_connected"], False)
 
-        # Connect desktop WS only; Drive queue file hinted for mobile must stay unclaimed.
+        # HTTP heartbeat-only enrolled desktop: online=True, ws_connected=False.
+        hc, _ = await asyncio.to_thread(
+            _http_call,
+            "POST",
+            f"{self.base_url}/devices/heartbeat",
+            {"slot": "desktop", "nickname": "rog", "platform": "linux", "reconnect": True},
+        )
+        self.assertEqual(hc, 200)
+        _, dh = await asyncio.to_thread(_http_call, "GET", f"{self.base_url}/devices")
+        desk_hb = next(d for d in dh["devices"] if d["slot"] == "desktop")
+        self.assertTrue(desk_hb["online"])
+        self.assertIs(desk_hb["ws_connected"], False)
+
         desk_r, desk_w, _ = await self._connect_ws("desktop")
         try:
             await _wait_until(lambda: self.state.is_desktop_ws_online())
-            c1, d1 = await asyncio.to_thread(_http_call, "GET", f"{self.base_url}/devices")
-            self.assertEqual(c1, 200)
+            _, d1 = await asyncio.to_thread(_http_call, "GET", f"{self.base_url}/devices")
             by_slot1 = {d["slot"]: d for d in d1["devices"]}
             self.assertIs(by_slot1["desktop"]["ws_connected"], True)
             self.assertIs(by_slot1["mobile"]["ws_connected"], False)
 
-            claimed: list[str] = []
+            # disconnected_by_user=True must report ws_connected=False even if writer still set.
+            self.state.devices["desktop"]["disconnected_by_user"] = True
+            _, d_disc = await asyncio.to_thread(_http_call, "GET", f"{self.base_url}/devices")
+            self.assertIs(next(d for d in d_disc["devices"] if d["slot"] == "desktop")["ws_connected"], False)
+            self.state.devices["desktop"]["disconnected_by_user"] = False
 
-            class HintedDriveClient:
+            claimed: list[str] = []
+            uploaded: dict[str, dict[str, Any]] = {}
+            pages_seen: list[str | None] = []
+            base_ok = {
+                "shared": False,
+                "ownedByMe": True,
+                "owners": [{"me": True}],
+                "permissions": [{"type": "user", "role": "owner"}],
+                "appProperties": {"owner_hash": OWNER_HASH, "target_slot": "mobile"},
+            }
+            page1 = [
+                {"id": f"mob-hint-{i}", "name": f"task-mob-hint-{i}.json", **base_ok}
+                for i in range(9)
+            ] + [
+                {
+                    "id": "bad-foreign-mob",
+                    "name": "task-foreign.json",
+                    "shared": True,
+                    "ownedByMe": False,
+                    "owners": [{"me": False}],
+                    "permissions": [{"type": "anyone", "role": "reader"}],
+                    "appProperties": {"owner_hash": "f" * 64, "target_slot": "mobile"},
+                }
+            ]
+            page2 = [
+                {
+                    "id": "desk-ready-1",
+                    "name": "task-desk-ready.json",
+                    "shared": False,
+                    "ownedByMe": True,
+                    "owners": [{"me": True}],
+                    "permissions": [{"type": "user", "role": "owner"}],
+                    "appProperties": {"owner_hash": OWNER_HASH, "target_slot": "desktop"},
+                }
+            ]
+
+            class PagedHintedDriveClient:
                 def get_access_token(self, *_a: str) -> str:
                     return "tok"
 
-                def list_unclaimed_tasks(self, *_a: str) -> list[dict[str, Any]]:
-                    return [
-                        {
-                            "id": "mob-hint-1",
-                            "name": "task-mob-hint.json",
-                            "shared": False,
-                            "ownedByMe": True,
-                            "owners": [{"me": True}],
-                            "permissions": [{"type": "user", "role": "owner"}],
-                            "appProperties": {"owner_hash": OWNER_HASH, "target_slot": "mobile"},
-                        }
-                    ]
+                def list_unclaimed_tasks_page(
+                    self, _tok: str, _folder: str, page_token: str | None = None
+                ) -> tuple[list[dict[str, Any]], str | None]:
+                    pages_seen.append(page_token)
+                    return (page1, "p2") if page_token is None else (page2, None)
+
+                def claim_file(self, _tok: str, fid: str, name: str) -> dict[str, Any]:
+                    claimed.append(fid)
+                    return {"id": fid, "name": f"DONE_{name}"}
+
+                def download_json(self, _tok: str, _fid: str) -> dict[str, Any]:
+                    return {"task_id": "desk-ready-t", "steps": [{"cmd": "ping"}]}
+
+                def upload_result(
+                    self, _tok: str, _folder: str, task_id: str, payload: dict[str, Any]
+                ) -> dict[str, Any]:
+                    uploaded[task_id] = payload
+                    return {"id": f"up-{task_id}"}
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GDRIVE_CLIENT_ID": "cid",
+                    "GDRIVE_CLIENT_SECRET": "csec",
+                    "GDRIVE_REFRESH_TOKEN": "rtok",
+                    "GDRIVE_QUEUE_FOLDER_ID": "mock-q-id",
+                    "GDRIVE_RESULTS_FOLDER_ID": "mock-r-id",
+                    "CHAOS_EXPECTED_OWNER_HASH": OWNER_HASH,
+                },
+                clear=False,
+            ):
+                processed = await relay.process_drive_queue_once(self.state, drive_client=PagedHintedDriveClient())  # type: ignore[arg-type]
+
+            self.assertEqual(pages_seen, [None, "p2"])
+            self.assertIn("bad-foreign-mob", self.state._rejected_drive_files)
+            self.assertIn("foreign", uploaded)
+            self.assertEqual(claimed, ["desk-ready-1"])
+            self.assertEqual(processed, 2)
+        finally:
+            del desk_r
+            desk_w.close()
+            await desk_w.wait_closed()
+
+        await _wait_until(lambda: not self.state.is_desktop_ws_online())
+        _, d_after = await asyncio.to_thread(_http_call, "GET", f"{self.base_url}/devices")
+        self.assertIs(next(d for d in d_after["devices"] if d["slot"] == "desktop")["ws_connected"], False)
+
+        # Symmetric skip: mobile WS connected + desktop offline skips desktop-hinted file.
+        mob_r, mob_w, _ = await self._connect_ws("mobile")
+        try:
+            await _wait_until(lambda: self.state.is_mobile_online())
+            _, dm = await asyncio.to_thread(_http_call, "GET", f"{self.base_url}/devices")
+            self.assertIs(next(d for d in dm["devices"] if d["slot"] == "mobile")["ws_connected"], True)
+            sym_claimed: list[str] = []
+
+            class DeskOnlyDrive:
+                def get_access_token(self, *_a: str) -> str:
+                    return "tok"
+
+                def list_unclaimed_tasks_page(
+                    self, _tok: str, _folder: str, page_token: str | None = None
+                ) -> tuple[list[dict[str, Any]], str | None]:
+                    del page_token
+                    return (
+                        [
+                            {
+                                "id": "desk-hint-only",
+                                "name": "task-desk-only.json",
+                                "shared": False,
+                                "ownedByMe": True,
+                                "owners": [{"me": True}],
+                                "permissions": [{"type": "user", "role": "owner"}],
+                                "appProperties": {"owner_hash": OWNER_HASH, "target_slot": "desktop"},
+                            }
+                        ],
+                        None,
+                    )
 
                 def claim_file(self, _tok: str, fid: str, _name: str) -> dict[str, Any]:
-                    claimed.append(fid)
+                    sym_claimed.append(fid)
                     return {"id": fid}
 
             with mock.patch.dict(
@@ -1059,16 +1175,17 @@ class DesktopRoutingAndWsReconnectTests(unittest.IsolatedAsyncioTestCase):
                     "GDRIVE_REFRESH_TOKEN": "rtok",
                     "GDRIVE_QUEUE_FOLDER_ID": "mock-q-id",
                     "GDRIVE_RESULTS_FOLDER_ID": "mock-r-id",
+                    "CHAOS_EXPECTED_OWNER_HASH": OWNER_HASH,
                 },
                 clear=False,
             ):
-                processed = await relay.process_drive_queue_once(self.state, drive_client=HintedDriveClient())  # type: ignore[arg-type]
-            self.assertEqual(processed, 0)
-            self.assertEqual(claimed, [])
+                p_sym = await relay.process_drive_queue_once(self.state, drive_client=DeskOnlyDrive())  # type: ignore[arg-type]
+            self.assertEqual(p_sym, 0)
+            self.assertEqual(sym_claimed, [])
         finally:
-            del desk_r
-            desk_w.close()
-            await desk_w.wait_closed()
+            del mob_r
+            mob_w.close()
+            await mob_w.wait_closed()
 
 
 if __name__ == "__main__":
