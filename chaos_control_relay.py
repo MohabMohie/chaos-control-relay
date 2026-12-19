@@ -1361,6 +1361,10 @@ class CampaignLedgerFullError(RuntimeError):
         super().__init__(message)
 
 
+class _WsProtocolError(ValueError):
+    """Raised on RFC 6455 framing violations requiring close status 1002."""
+
+
 def _snapshot_lease_rec(rec: dict[str, Any]) -> dict[str, Any]:
     return copy.deepcopy({k: v for k, v in rec.items() if k != "executed_waves"})
 
@@ -2163,6 +2167,7 @@ class RelayState:
         self._drive_sync_task: asyncio.Task[Any] | None = None
         self._state_save_seq: int = 0
         self._state_written_seq: int = 0
+        self._disconnect_epoch: dict[str, int] = {"mobile": 0, "desktop": 0}
         self._drive_client = DriveOAuthClient()
         self._active_connections: int = 0
         self._max_connections: int = _max_active_connections()
@@ -2283,14 +2288,17 @@ class RelayState:
 
         return [mob_entry, desk_entry]
 
-    def _snapshot_devices_state_bytes(self) -> tuple[int, bytes]:
+    def _snapshot_devices_state_bytes(
+        self,
+        devices_override: dict[str, dict[str, Any]] | None = None,
+    ) -> tuple[int, bytes]:
         with self._state_seq_lock:
             self._state_save_seq += 1
             seq = self._state_save_seq
             doc = {
                 "schema": "chaos-relay-devices-state/v1.3",
                 "updated_at_ms": self.now_ms(),
-                "devices": self.devices,
+                "devices": self.devices if devices_override is None else devices_override,
             }
             raw = (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
             return seq, raw
@@ -2431,14 +2439,16 @@ async def _ws_read_frame(
     max_payload_bytes: int = MAX_MESSAGE_BYTES,
 ) -> tuple[bool, int, bytes]:
     b0, b1 = await reader.readexactly(2)
+    if (b0 & 0x70) != 0:
+        raise _WsProtocolError("WebSocket RSV bits must be 0")
     fin = (b0 & 0x80) != 0
     opcode = b0 & 0x0F
     if (0x3 <= opcode <= 0x7) or opcode >= 0xB:
-        raise ValueError("Reserved WebSocket opcode")
+        raise _WsProtocolError("Reserved WebSocket opcode")
     masked = (b1 & 0x80) != 0
     length = b1 & 0x7F
     if opcode >= 0x8 and (not fin or length > 125):
-        raise ValueError("Invalid WebSocket control frame")
+        raise _WsProtocolError("Invalid WebSocket control frame")
     if length == 126:
         (length,) = struct.unpack("!H", await reader.readexactly(2))
     elif length == 127:
@@ -4122,8 +4132,10 @@ def _apply_ws_device_metadata(
     device_id: str,
     capabilities: list[str] | None,
     nickname_override: bool,
+    devices: dict[str, dict[str, Any]] | None = None,
 ) -> str:
-    rec = state.devices[slot]
+    dev_map = state.devices if devices is None else devices
+    rec = dev_map[slot]
     now_ms = state.now_ms()
     rec["enrolled"] = True
     rec["disconnected_by_user"] = False
@@ -4145,7 +4157,7 @@ def _apply_ws_device_metadata(
         )
 
     other_slot = "desktop" if slot == "mobile" else "mobile"
-    other_rec = state.devices[other_slot]
+    other_rec = dev_map[other_slot]
     other_nick = str(other_rec.get("nickname") or "") if other_rec.get("enrolled") else ""
 
     clean_cand = candidate_nick.strip()
@@ -4247,8 +4259,8 @@ async def _handle_ws(
             # RFC 6455 Sections 5.4 & 5.5: control frames (opcode >= 0x8) may interleave
             # between fragmented data frames, must be final, and must not exceed 125 bytes.
             if opcode >= 0x8:
-                if not fin or len(payload) > 125:
-                    raise ValueError("Invalid WebSocket control frame")
+                if opcode >= 0xB or not fin or len(payload) > 125:
+                    raise _WsProtocolError("Invalid WebSocket control frame")
                 if opcode == 0x8:
                     break
                 if opcode == 0x9:
@@ -4267,9 +4279,11 @@ async def _handle_ws(
                 continue
 
             if not authed and (opcode in (0x0, 0x2) or (opcode == 0x1 and not fin)):
-                raise ValueError("Unauthenticated WebSocket frame must be final text")
+                raise _WsProtocolError("Unauthenticated WebSocket frame must be final text")
 
             if opcode in (0x1, 0x2):
+                if frag_opcode != 0:
+                    raise _WsProtocolError("New WebSocket data frame received mid-fragmentation")
                 frag_buf.clear()
                 frag_opcode = opcode
                 if len(payload) > MAX_MESSAGE_BYTES:
@@ -4280,7 +4294,7 @@ async def _handle_ws(
                     raise ValueError("WebSocket message exceeds MAX_MESSAGE_BYTES")
                 frag_buf.extend(payload)
             else:
-                continue
+                raise _WsProtocolError("Unexpected WebSocket continuation or reserved frame")
 
             if not fin:
                 continue
@@ -4412,15 +4426,75 @@ async def _handle_ws(
                 override = msg_override or q_override
 
                 rejected_disconnect = False
+                was_disconnected = False
+                pre_disc_epoch = 0
                 eff_nick = ""
+                candidate_slot_snap: dict[str, Any] | None = None
                 pending_save: tuple[int, bytes] | None = None
                 writer_lock: asyncio.Lock | None = None
                 async with state.write_lock:
-                    if state.devices[ws_slot].get("disconnected_by_user", False) and (
+                    was_disconnected = bool(state.devices[ws_slot].get("disconnected_by_user", False))
+                    pre_disc_epoch = state._disconnect_epoch[ws_slot]
+                    if was_disconnected and (
                         explicit_reconnect is False
                         or (explicit_reconnect is None and _strict_ws_reconnect_enabled())
                     ):
                         rejected_disconnect = True
+                    else:
+                        candidate_devices = copy.deepcopy(state.devices)
+                        _apply_ws_device_metadata(
+                            state,
+                            slot=ws_slot,
+                            candidate_nick=cand_nick,
+                            platform="android" if ws_slot == "mobile" else plat,
+                            device_id=dev_id,
+                            capabilities=caps,
+                            nickname_override=override,
+                            devices=candidate_devices,
+                        )
+                        candidate_slot_snap = {
+                            k: v for k, v in candidate_devices[ws_slot].items() if k != "last_seen_ms"
+                        }
+                        pending_save = state._snapshot_devices_state_bytes(devices_override=candidate_devices)
+                if rejected_disconnect:
+                    await _send_ws_frame_locked(
+                        state,
+                        writer,
+                        0x1,
+                        json.dumps(
+                            {
+                                "event": "remote_disconnect",
+                                "slot": ws_slot,
+                                "reason": "disconnected_by_user",
+                            }
+                        ).encode("utf-8"),
+                    )
+                    try:
+                        await _send_ws_frame_locked(state, writer, 0x8, b"")
+                    except Exception:
+                        pass
+                    break
+                # Flush state BEFORE publishing the active writer or acquiring writer_lock so a
+                # slow storage fsync never blocks concurrent RPC sends or kills a healthy socket.
+                if pending_save is not None:
+                    await state._flush_devices_state_bytes_async(*pending_save)
+                suppressed = False
+                needs_resave = False
+                async with state.write_lock:
+                    cur_disc = bool(state.devices[ws_slot].get("disconnected_by_user", False))
+                    if (
+                        writer.is_closing()
+                        or state._disconnect_epoch[ws_slot] != pre_disc_epoch
+                        or (
+                            cur_disc
+                            and (
+                                not was_disconnected
+                                or explicit_reconnect is False
+                                or (explicit_reconnect is None and _strict_ws_reconnect_enabled())
+                            )
+                        )
+                    ):
+                        suppressed = True
                     else:
                         if ws_slot == "mobile":
                             old_w = state.phone_writer
@@ -4464,40 +4538,22 @@ async def _handle_ws(
                                 capabilities=caps,
                                 nickname_override=override,
                             )
-                        pending_save = state._snapshot_devices_state_bytes()
+                        live_slot_snap = {
+                            k: v for k, v in state.devices[ws_slot].items() if k != "last_seen_ms"
+                        }
+                        if candidate_slot_snap is not None and live_slot_snap != candidate_slot_snap:
+                            needs_resave = True
                         authed = True
                         writer_lock = state._writer_locks.get(writer)
                         if writer_lock is None:
                             writer_lock = asyncio.Lock()
                             state._writer_locks[writer] = writer_lock
                         await writer_lock.acquire()
-                if rejected_disconnect:
-                    await _send_ws_frame_locked(
-                        state,
-                        writer,
-                        0x1,
-                        json.dumps(
-                            {
-                                "event": "remote_disconnect",
-                                "slot": ws_slot,
-                                "reason": "disconnected_by_user",
-                            }
-                        ).encode("utf-8"),
-                    )
-                    try:
-                        await _send_ws_frame_locked(state, writer, 0x8, b"")
-                    except Exception:
-                        pass
-                    break
+                if suppressed:
+                    raise ConnectionError("WebSocket writer no longer active")
                 try:
-                    if pending_save is not None:
-                        await state._flush_devices_state_bytes_async(*pending_save)
                     active_w = state.phone_writer if ws_slot == "mobile" else state.desktop_writer
-                    if (
-                        writer.is_closing()
-                        or active_w is not writer
-                        or state.devices[ws_slot].get("disconnected_by_user", False)
-                    ):
+                    if writer.is_closing() or active_w is not writer:
                         raise ConnectionError("WebSocket writer no longer active")
                     await asyncio.wait_for(
                         _ws_send_frame(
@@ -4510,15 +4566,11 @@ async def _handle_ws(
                 finally:
                     if writer_lock is not None:
                         writer_lock.release()
+                if needs_resave:
+                    _track_bg_task(state, asyncio.create_task(state.save_devices_state_async()))
             elif mtype == "device_hello" and authed:
                 hello_slot = str(msg.get("slot") or ws_slot or "mobile").strip().lower()
                 if hello_slot not in VALID_DEVICE_SLOTS or hello_slot != ws_slot:
-                    continue
-                is_active_writer = (
-                    (hello_slot == "mobile" and state.phone_writer is writer)
-                    or (hello_slot == "desktop" and state.desktop_writer is writer)
-                )
-                if not is_active_writer:
                     continue
                 cand_nick = str(msg.get("nickname") or "").strip()
                 plat = str(msg.get("platform") or ("android" if hello_slot == "mobile" else "linux")).strip().lower()
@@ -4528,18 +4580,28 @@ async def _handle_ws(
                     override = _opt_strict_bool(msg, "nickname_override", False)
                 except ValueError:
                     continue
-                eff_nick = _apply_ws_device_metadata(
-                    state,
-                    slot=hello_slot,
-                    candidate_nick=cand_nick,
-                    platform=plat,
-                    device_id=dev_id,
-                    capabilities=caps,
-                    nickname_override=override,
-                )
-                if hello_slot == "mobile" and isinstance(state.phone_meta, dict):
-                    state.phone_meta["nickname"] = eff_nick
-                await state.save_devices_state_async()
+                hello_save: tuple[int, bytes] | None = None
+                async with state.write_lock:
+                    is_active_writer = (
+                        (hello_slot == "mobile" and state.phone_writer is writer)
+                        or (hello_slot == "desktop" and state.desktop_writer is writer)
+                    )
+                    if not is_active_writer:
+                        continue
+                    eff_nick = _apply_ws_device_metadata(
+                        state,
+                        slot=hello_slot,
+                        candidate_nick=cand_nick,
+                        platform=plat,
+                        device_id=dev_id,
+                        capabilities=caps,
+                        nickname_override=override,
+                    )
+                    if hello_slot == "mobile" and isinstance(state.phone_meta, dict):
+                        state.phone_meta["nickname"] = eff_nick
+                    hello_save = state._snapshot_devices_state_bytes()
+                if hello_save is not None:
+                    await state._flush_devices_state_bytes_async(*hello_save)
             elif (
                 mtype == "rpc_result"
                 and authed
@@ -4560,6 +4622,11 @@ async def _handle_ws(
                         fut.set_result(raw_res)
                     else:
                         fut.set_result({"ok": False, "error": "invalid result" if raw_res is not None else "empty result"})
+    except _WsProtocolError:
+        try:
+            await _send_ws_frame_locked(state, writer, 0x8, struct.pack("!H", 1002), timeout_s=1.0)
+        except Exception:
+            pass
     except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError, ValueError):
         pass
     finally:
@@ -4885,6 +4952,7 @@ async def _handle_devices_disconnect(
     evt_bytes = json.dumps({"event": "remote_disconnect", "slot": slot}).encode("utf-8")
     target_w: asyncio.StreamWriter | None = None
     async with state.write_lock:
+        state._disconnect_epoch[slot] += 1
         rec["disconnected_by_user"] = True
         if slot == "mobile":
             target_w = state.phone_writer
@@ -5898,7 +5966,7 @@ def main() -> None:
         with open(args.vault, encoding="utf-8") as vf:
             secret = str(json.load(vf).get("relay_secret_hex", "")).strip()
     if len(secret) < 32:
-        raise SystemExit("CHAOS_CONTROL_SECRET environment variable (>=32 hex chars) is required.")
+        raise SystemExit("CHAOS_CONTROL_SECRET environment variable (>=32 characters) is required.")
     asyncio.run(serve(args.host, args.port, secret, args.tls_cert, args.tls_key))
 
 
