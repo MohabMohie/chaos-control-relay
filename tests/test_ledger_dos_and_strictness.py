@@ -698,6 +698,169 @@ class LedgerDosAndStrictnessTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(code, 400)
         self.assertEqual(cmds, [])
 
+    async def test_r2_payload_container_guards_and_phase0_overflow(self) -> None:
+        cmds: list[dict[str, Any]] = []
+        r_mob, w_mob = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=b"r2-guards-k00001")
+        self._spawn_phone_echo(r_mob, w_mob, cmds)
+        await _wait_until(self.state.is_mobile_online)
+        try:
+            for label, body in (
+                ("rpc_steps", {"cmd": "ping", "steps": [{"cmd": "ping"}]}),
+                ("rpc_steps_none", {"cmd": "ping", "steps": None}),
+                ("rpc_item_groups", {"cmd": "ping", "item_groups": []}),
+                ("rpc_waves", {"cmd": "ping", "waves": []}),
+                ("rpc_goal", {"cmd": "ping", "goal": "do something"}),
+                ("rpc_goal_ws", {"cmd": "ping", " GOAL ": "do something"}),
+                ("rpc_mixed_case_ws", {"cmd": "ping", " Steps ": []}),
+            ):
+                with self.subTest(case=label):
+                    code, resp = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}/rpc", body)
+                    self.assertEqual(code, 400)
+                    self.assertEqual(resp.get("error_code"), "PAYLOAD_INVALID")
+
+            c_batch_nested, b_nested = await asyncio.to_thread(
+                _http_call,
+                "POST",
+                f"{self.base_url}/batch",
+                {"steps": [{"cmd": "ping", "steps": [{"cmd": "tap", "x": 1, "y": 2}]}]},
+            )
+            self.assertEqual(c_batch_nested, 400)
+            self.assertEqual(b_nested.get("error_code"), "PAYLOAD_INVALID")
+
+            c_batch_deep, b_deep = await asyncio.to_thread(
+                _http_call,
+                "POST",
+                f"{self.base_url}/batch",
+                {"steps": [{"cmd": "ping", "args": {"steps": [{"cmd": "tap"}]}}]},
+            )
+            self.assertEqual(c_batch_deep, 400)
+            self.assertEqual(b_deep.get("error_code"), "PAYLOAD_INVALID")
+
+            c_batch_waves_case, b_wc = await asyncio.to_thread(
+                _http_call, "POST", f"{self.base_url}/batch", {"Waves": []}
+            )
+            self.assertEqual(c_batch_waves_case, 400)
+            self.assertEqual(b_wc.get("error_code"), "PAYLOAD_INVALID")
+
+            ig_nested = [{"item_id": "g1", "steps": [{"cmd": "tap", "x": 1, "y": 2, "waves": []}]}]
+            ig_lease = _make_test_campaign_lease("r2-ig-nested", ig_nested, now_ms=self.fake_now_ms)
+            c_ig, b_ig = await asyncio.to_thread(
+                _http_call,
+                "POST",
+                f"{self.base_url}/batch",
+                {"item_groups": ig_nested, "campaign_lease": ig_lease},
+            )
+            self.assertEqual(c_ig, 400)
+            self.assertEqual(b_ig.get("error_code"), "PAYLOAD_INVALID")
+
+            for label, drv_doc, expected_code in (
+                ("nested_in_step", {"steps": [{"cmd": "ping", "item_groups": []}]}, "PAYLOAD_INVALID"),
+                ("unleased_waves", {"waves": [{"steps": [{"cmd": "tap", "x": 1, "y": 2}]}]}, "PAYLOAD_INVALID"),
+                ("bad_item_groups", {"item_groups": "bad"}, "PAYLOAD_INVALID"),
+                ("bad_steps", {"steps": "bad"}, "PAYLOAD_INVALID"),
+                ("item_groups_none", {"item_groups": None}, "PAYLOAD_INVALID"),
+                ("waves_case", {"Waves": []}, "PAYLOAD_INVALID"),
+                ("nested_in_grp", {"item_groups": [{"item_id": "g1", "steps": [{"cmd": "ping"}], "waves": []}]}, "PAYLOAD_INVALID"),
+                ("nested_in_rec", {"item_groups": [{"item_id": "g1", "steps": [{"cmd": "ping"}], "recovery_nav": [{"cmd": "ping", "steps": []}]}]}, "PAYLOAD_INVALID"),
+            ):
+                with self.subTest(drive_case=label):
+                    drv_res = await relay._execute_drive_task_payload(self.state, f"r2-drv-{label}", drv_doc)
+                    self.assertEqual(drv_res.get("status"), "error")
+                    self.assertEqual(drv_res.get("error_code"), expected_code)
+
+            with self.assertRaises(ValueError):
+                relay._reject_nested_containers_in_doc({"waves": [{"waves": []}]})
+            with self.assertRaises(ValueError):
+                relay._reject_nested_containers_in_doc({"Waves": [{"Scroll_Steps": [{"Steps": []}]}]})
+
+            with self.assertRaises(relay.Phase0MutationForbiddenError):
+                relay._validate_phase0_step_fallback({"cmd": "ping", "steps": []}, 0, slot="mobile")
+            for bad_swipe in (
+                {"cmd": "swipe", "x1": 0, "y1": 0, "x2": 10**400, "y2": 0, "duration_ms": 250},
+                {"cmd": "swipe", "x1": True, "y1": 0, "x2": 300, "y2": 0, "duration_ms": 250},
+                {"cmd": "swipe", "x1": 0, "y1": 0, "x2": float("inf"), "y2": 0, "duration_ms": 250},
+                {"cmd": "swipe", "x1": 1e308, "y1": 0, "x2": -1e308, "y2": 0, "duration_ms": 250},
+                {"cmd": "swipe", "dx": 10**400, "dy": 0, "duration_ms": 250},
+                {"cmd": "swipe", "dx": 300, "dy": 0, "duration_ms": True},
+                {"cmd": "swipe", "dx": 300, "dy": 0, "duration_ms": 250.5},
+            ):
+                with self.subTest(bad_swipe=bad_swipe):
+                    with self.assertRaises(relay.Phase0MutationForbiddenError):
+                        relay._validate_phase0_step_fallback(bad_swipe, 0, slot="mobile")
+            for bad_p0 in (
+                {"item_groups": "not-a-list"},
+                {"item_groups": None, "steps": [{"cmd": "ping"}]},
+                {"waves": "not-a-list"},
+                {"waves": None, "steps": [{"cmd": "ping"}]},
+                {"Waves": [], "steps": [{"cmd": "ping"}]},
+                {"CMD": "ping", "steps": [{"cmd": "ping"}]},
+                {"cmd": "ping", "steps": [{"cmd": "ping"}]},
+            ):
+                with self.subTest(bad_p0=bad_p0):
+                    with self.assertRaises(relay.Phase0MutationForbiddenError):
+                        relay._validate_phase0_relay_payload(bad_p0, slot="mobile")
+
+            for bad_groups in (
+                [{"item_id": "g1", "shell": "id", "steps": [{"cmd": "ping"}]}],
+                [{"item_id": "g1", "steps": "not-a-list"}],
+                [{"item_id": "g1", "steps": [{"cmd": "ping"}], "recovery_nav": "ping"}],
+                [{"item_id": "g1", "steps": [{"cmd": "ping"}], "recovery_nav": [{"cmd": "ping", "steps": []}]}],
+                [{"item_id": "g1", "steps": [{"cmd": "ping"}], "waves": []}],
+            ):
+                with self.assertRaises(relay.Phase0MutationForbiddenError):
+                    relay._prevalidate_item_groups(bad_groups)
+
+            # Live HTTP session-locked campaign rejects omitted session_id on /rpc
+            sess_step = {"cmd": "tap", "x": 1, "y": 2}
+            sess_lease = _make_test_campaign_lease("r2-http-sess", [sess_step], now_ms=self.fake_now_ms)
+            c_ok, _ = await asyncio.to_thread(
+                _http_call, "POST", f"{self.base_url}/rpc", {**sess_step, "session_id": "s-lock", "campaign_lease": sess_lease}
+            )
+            self.assertEqual(c_ok, 200)
+            c_omit, b_omit = await asyncio.to_thread(
+                _http_call, "POST", f"{self.base_url}/rpc", {**sess_step, "campaign_lease": sess_lease}
+            )
+            self.assertEqual(c_omit, 409)
+            self.assertEqual(b_omit.get("error_code"), "APPROVAL_BUDGET_EXCEEDED")
+            self.assertEqual(cmds, [{**sess_step, "session_id": "s-lock", "campaign_lease": sess_lease}])
+        finally:
+            w_mob.close()
+            await w_mob.wait_closed()
+
+    def test_r2_campaign_ledger_rejects_omitted_session_id_and_preserves_errors(self) -> None:
+        ledger = relay.CampaignLeaseLedger()
+        ts = self.fake_now_ms
+        steps = [{"cmd": "tap", "x": 1, "y": 2}]
+        lease_w0 = _make_test_campaign_lease("r2-sess-lock", steps, wave_index=0, max_waves=3, now_ms=ts)
+        lease_w1 = _make_test_campaign_lease("r2-sess-lock", steps, wave_index=1, max_waves=3, now_ms=ts)
+        ledger.register_or_verify_wave(lease_w0, device_id="mobile", session_id="sess-1", now_ms=ts, source="batch")
+
+        for bad_sid in ("", "   ", "SESS-1"):
+            with self.subTest(bad_sid=bad_sid):
+                with self.assertRaises(relay.CampaignBudgetConflictError):
+                    ledger.register_or_verify_wave(lease_w1, device_id="mobile", session_id=bad_sid, now_ms=ts, source="batch")
+                with self.assertRaises(relay.CampaignBudgetConflictError):
+                    ledger.verify_active_step_lease(lease_w0, device_id="mobile", session_id=bad_sid, now_ms=ts)
+        snap = ledger.verify_active_step_lease(lease_w0, device_id="mobile", session_id=" sess-1 ", now_ms=ts)
+        self.assertEqual(snap["campaign_id"], "r2-sess-lock")
+
+        # Existing campaign + invalid plan_digest_sha256 preserves STEPS_DIGEST_MISMATCH
+        with self.assertRaises(ValueError) as bad_pdig_ctx:
+            ledger.verify_active_step_lease({**lease_w0, "plan_digest_sha256": "not-hex"}, device_id="mobile", session_id="sess-1", now_ms=ts)
+        self.assertEqual(relay._lease_err_code(str(bad_pdig_ctx.exception)), "STEPS_DIGEST_MISMATCH")
+
+        # Malformed steps_sha256 with session conflict preserves CampaignBudgetConflictError
+        with self.assertRaises(relay.CampaignBudgetConflictError):
+            ledger.register_or_verify_wave({**lease_w1, "steps_sha256": "bad"}, device_id="mobile", session_id="wrong", now_ms=ts)
+
+        expired_new = _make_test_campaign_lease("r2-exp-new", steps, now_ms=ts - 600_000, ttl_ms=1000)
+        with self.assertRaises(ValueError):
+            ledger.register_or_verify_wave(expired_new, device_id="mobile", session_id="s-x", now_ms=ts)
+        bad_ttl_existing = {**lease_w0, "expires_at_ms": lease_w0["issued_at_ms"]}
+        with self.assertRaises(relay.CampaignBudgetConflictError) as ttl_ctx:
+            ledger.verify_active_step_lease(bad_ttl_existing, device_id="mobile", session_id="sess-1", now_ms=ts)
+        self.assertIn("APPROVAL_BUDGET_EXCEEDED:", str(ttl_ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
