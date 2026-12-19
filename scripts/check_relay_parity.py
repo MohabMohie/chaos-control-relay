@@ -195,8 +195,9 @@ def _is_constant_name(name: str) -> bool:
     return bool(stripped) and stripped == stripped.upper() and any(ch.isalpha() for ch in stripped)
 
 
-def _compute_symbol_digests(tree: ast.Module) -> dict[str, str]:
+def _compute_symbol_digests(tree: ast.Module) -> tuple[dict[str, str], set[str]]:
     digests: dict[str, str] = {}
+    const_names: set[str] = set()
     for stmt in tree.body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             dumped = ast.dump(stmt, include_attributes=False).encode("utf-8")
@@ -206,10 +207,17 @@ def _compute_symbol_digests(tree: ast.Module) -> dict[str, str]:
                 if isinstance(target, ast.Name) and _is_constant_name(target.id):
                     dumped = ast.dump(stmt, include_attributes=False).encode("utf-8")
                     digests[target.id] = hashlib.sha256(dumped).hexdigest()
-        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and _is_constant_name(stmt.target.id):
+                    const_names.add(target.id)
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and stmt.value is not None
+            and isinstance(stmt.target, ast.Name)
+            and _is_constant_name(stmt.target.id)
+        ):
             dumped = ast.dump(stmt, include_attributes=False).encode("utf-8")
             digests[stmt.target.id] = hashlib.sha256(dumped).hexdigest()
-    return digests
+            const_names.add(stmt.target.id)
+    return digests, const_names
 
 
 def check_parity(
@@ -296,10 +304,18 @@ def check_parity(
                 drift.append(f"missing private symbols vs upstream: {', '.join(missing_private)}")
             if extra_private:
                 drift.append(f"extra private symbols vs upstream: {', '.join(extra_private)}")
-            relay_digests = _compute_symbol_digests(ast.parse(relay_path.read_text(encoding="utf-8"), filename=str(relay_path)))
-            upstream_digests = _compute_symbol_digests(
+            relay_digests, relay_consts = _compute_symbol_digests(
+                ast.parse(relay_path.read_text(encoding="utf-8"), filename=str(relay_path))
+            )
+            upstream_digests, upstream_consts = _compute_symbol_digests(
                 ast.parse(upstream_path.read_text(encoding="utf-8"), filename=str(upstream_path))
             )
+            missing_consts = sorted(upstream_consts - relay_consts)
+            extra_consts = sorted(relay_consts - upstream_consts)
+            if missing_consts:
+                drift.append(f"missing constants vs upstream: {', '.join(missing_consts)}")
+            if extra_consts:
+                drift.append(f"extra constants vs upstream: {', '.join(extra_consts)}")
             shared_names = sorted(set(relay_digests) & set(upstream_digests))
             changed_bodies = [name for name in shared_names if relay_digests[name] != upstream_digests[name]]
             if changed_bodies:

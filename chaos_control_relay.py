@@ -2141,10 +2141,11 @@ def _validate_plaintext_container_keys(doc: dict[str, Any], label: str, *, requi
             raise ValueError("PAYLOAD_INVALID: 'item_groups' must be a JSON array.")
         if kn == "steps" and require_list_steps and not isinstance(v, list):
             raise ValueError("PAYLOAD_INVALID: 'steps' must be a JSON array.")
-    if len(seen_containers) > 1 or (any(str(k).strip().lower() == "cmd" for k in doc.keys()) and seen_containers):
-        raise ValueError(
-            f"PAYLOAD_INVALID: {label} cannot mix 'cmd' with container key(s) {seen_containers}."
-        )
+    has_cmd = any(str(k).strip().lower() == "cmd" for k in doc.keys())
+    if len(seen_containers) > 1 and not has_cmd:
+        raise ValueError(f"PAYLOAD_INVALID: {label} cannot mix container key(s) {seen_containers}.")
+    if has_cmd and seen_containers:
+        raise ValueError(f"PAYLOAD_INVALID: {label} cannot mix 'cmd' with container key(s) {seen_containers}.")
 
 
 def _reject_nested_containers_in_doc(doc: dict[str, Any], label: str = "payload") -> None:
@@ -2216,11 +2217,12 @@ def _verify_plaintext_lease_digests(
     lease_obj: dict[str, Any],
 ) -> None:
     """Verify steps_sha256 (and plan_digest_sha256 when approved_items given) on plaintext /batch or Drive tasks."""
-    containers = [k for k in ("steps", "item_groups", "waves") if k in doc]
-    if len(containers) > 1 or ("cmd" in doc and containers):
-        mixed = ["cmd", *containers] if "cmd" in doc else containers
+    norm_keys = {str(k).strip().lower() for k in doc.keys()}
+    containers = [k for k in ("steps", "item_groups", "waves") if k in norm_keys]
+    if len(containers) > 1 or ("cmd" in norm_keys and containers):
+        mixed = ["cmd", *containers] if "cmd" in norm_keys else containers
         raise ValueError(f"STEPS_DIGEST_MISMATCH: payload cannot mix action containers {mixed}")
-    if "waves" in doc:
+    if "waves" in norm_keys:
         raise ValueError("STEPS_DIGEST_MISMATCH: unsupported plaintext 'waves' container")
     lease_steps_sha = str(lease_obj.get("steps_sha256") or "").strip().lower()
     if not _HEX64_RE.fullmatch(lease_steps_sha):
@@ -2364,10 +2366,24 @@ def _reject_mixed_envelope_fields(outer: dict[str, Any], env_v2: dict[str, Any])
         raise ValueError("ChaosEnvelope v3 wrapper cannot carry unsigned outer campaign_lease")
 
 
+def _normalize_unique_wrapper_keys(doc: dict[str, Any], label: str) -> dict[str, Any]:
+    checked = {"chaos_envelope_v2", "chaos_envelope_v3", "target_slot", "phase"}
+    out: dict[str, Any] = {}
+    for k, v in doc.items():
+        ks = str(k)
+        kn = ks.strip().lower()
+        if kn in out:
+            if kn in checked:
+                raise ValueError(f"Duplicate normalized key {kn!r} in {label}")
+            continue
+        out[kn] = v
+    return out
+
+
 def _validate_envelope_wrapper_consistency(outer: dict[str, Any], env: dict[str, Any]) -> None:
-    """Reject dual v2+v3 envelope wrappers and conflicting outer/envelope target_slot or phase."""
-    outer_by_norm = {str(k).strip().lower(): v for k, v in outer.items()}
-    env_by_norm = {str(k).strip().lower(): v for k, v in env.items()}
+    """Reject dual v2+v3 envelope wrappers, duplicate normalized keys, and conflicting target_slot or phase."""
+    outer_by_norm = _normalize_unique_wrapper_keys(outer, "envelope wrapper")
+    env_by_norm = _normalize_unique_wrapper_keys(env, "envelope")
     if outer_by_norm.get("chaos_envelope_v2") is not None and outer_by_norm.get("chaos_envelope_v3") is not None:
         raise ValueError("Cannot supply both chaos_envelope_v2 and chaos_envelope_v3")
     if outer is not env:
@@ -4059,7 +4075,7 @@ async def _execute_drive_task_payload(
         norm_task_keys.intersection({"chaos_envelope_v2", "chaos_envelope_v3"})
         or task_doc.get("alg") == _ENVELOPE_ALG
         or (not isinstance(task_doc.get("v"), bool) and task_doc.get("v") in (2, 3))
-        or str(task_doc.get("version") or "") in ("2.0", "3.0")
+        or str(task_doc.get("version") or "").strip() in ("2.0", "3.0")
     ):
         return _drive_error_result(
             task_id,
@@ -5882,6 +5898,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 try:
                     _opt_strict_bool(payload, "contains_mutations", False)
                     _opt_strict_bool(env_v2, "contains_mutations", False)
+                    timeout_s = min(30.0, max(3.0, _parse_blind_batch_timeout_s(payload, env_v2, default_s=15.0, max_s=30.0)))
                 except ValueError as exc:
                     await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": str(exc)})
                     return
