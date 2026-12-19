@@ -1401,6 +1401,7 @@ class CampaignLeaseLedger:
         ts: int,
         require_steps_sha: bool,
         conflict_on_window: bool,
+        validate_steps_sha: bool = True,
     ) -> tuple[str, str, str, int, int, int, int]:
         cid = str(lease_dict.get("campaign_id") or "").strip()
         pdig = str(lease_dict.get("plan_digest_sha256") or "").strip().lower()
@@ -1417,33 +1418,39 @@ class CampaignLeaseLedger:
         mid_pol = str(lease_dict.get("mid_run_approval_policy") or "")
         post_pol = str(lease_dict.get("post_run_approval_policy") or "")
 
-        if not cid or len(cid) > 128 or not _HEX64_RE.fullmatch(pdig):
+        if not _HEX64_RE.fullmatch(pdig):
+            if require_steps_sha:
+                raise ValueError("STEPS_DIGEST_MISMATCH: /rpc campaign_lease requires 64-hex plan/steps digests")
             raise ValueError("campaign_lease missing valid campaign_id (<=128 chars) or 64-hex plan_digest_sha256")
-        if require_steps_sha:
-            if not _HEX64_RE.fullmatch(lease_steps_sha):
-                raise ValueError("STEPS_DIGEST_MISMATCH: /rpc campaign_lease requires 64-hex steps_sha256")
-        elif lease_steps_sha and not _HEX64_RE.fullmatch(lease_steps_sha):
-            raise ValueError("STEPS_DIGEST_MISMATCH: campaign_lease steps_sha256 must be 64 lowercase hex chars")
+        if not cid or len(cid) > 128:
+            raise ValueError("campaign_lease missing valid campaign_id (<=128 chars) or 64-hex plan_digest_sha256")
+        if validate_steps_sha:
+            if require_steps_sha:
+                if not _HEX64_RE.fullmatch(lease_steps_sha):
+                    raise ValueError("STEPS_DIGEST_MISMATCH: /rpc campaign_lease requires 64-hex steps_sha256")
+            elif lease_steps_sha and not _HEX64_RE.fullmatch(lease_steps_sha):
+                raise ValueError("STEPS_DIGEST_MISMATCH: campaign_lease steps_sha256 must be 64 lowercase hex chars")
         if max_budget != 1 or consumed != 1 or mid_pol != "FORBIDDEN" or post_pol != "FORBIDDEN":
             raise CampaignBudgetConflictError(
                 "APPROVAL_BUDGET_EXCEEDED: MAX_APPROVALS=1 and mid/post FORBIDDEN required"
             )
         ttl = expires_at_ms - issued_at_ms
         win_exc = CampaignBudgetConflictError if conflict_on_window else ValueError
+        win_prefix = "APPROVAL_BUDGET_EXCEEDED: " if conflict_on_window else ""
         if ttl <= 0 or ttl > _MAX_CAMPAIGN_LEASE_TTL_MS:
             raise win_exc(
-                f"TTL_WINDOW_INVALID: CampaignApprovalLease TTL {ttl}ms outside (0, {_MAX_CAMPAIGN_LEASE_TTL_MS}]ms"
+                f"{win_prefix}TTL_WINDOW_INVALID: CampaignApprovalLease TTL {ttl}ms outside (0, {_MAX_CAMPAIGN_LEASE_TTL_MS}]ms"
             )
         if issued_at_ms > ts + _MAX_FUTURE_SKEW_MS:
             raise win_exc(
-                "CLOCK_SKEW_EXCEEDED: CampaignApprovalLease issued_at_ms exceeds +30s future clock-skew bound"
+                f"{win_prefix}CLOCK_SKEW_EXCEEDED: CampaignApprovalLease issued_at_ms exceeds +30s future clock-skew bound"
             )
         if ts > expires_at_ms:
-            raise win_exc("CampaignApprovalLease has expired")
+            raise win_exc(f"{win_prefix}CampaignApprovalLease has expired")
         if max_waves < 1 or max_waves > 64:
-            raise win_exc(f"max_waves ({max_waves}) out of [1, 64]")
+            raise win_exc(f"{win_prefix}max_waves ({max_waves}) out of [1, 64]")
         if wave_idx < 0 or wave_idx >= max_waves:
-            raise win_exc(f"wave_index {wave_idx} out of [0, {max_waves})")
+            raise win_exc(f"{win_prefix}wave_index {wave_idx} out of [0, {max_waves})")
         return cid, pdig, lease_steps_sha, wave_idx, max_waves, issued_at_ms, expires_at_ms
 
     def register_or_verify_wave(
@@ -1470,6 +1477,7 @@ class CampaignLeaseLedger:
                 ts=ts,
                 require_steps_sha=False,
                 conflict_on_window=False,
+                validate_steps_sha=False,
             )
         )
 
@@ -1484,6 +1492,12 @@ class CampaignLeaseLedger:
 
         key = (dev_key, cid)
         existing = self._entries.get(key)
+        if existing is not None and existing.get("session_key") and sess_key != existing["session_key"]:
+            raise CampaignBudgetConflictError(
+                f"APPROVAL_BUDGET_EXCEEDED: campaign '{cid}' is locked to a different session"
+            )
+        if lease_steps_sha and not _HEX64_RE.fullmatch(lease_steps_sha):
+            raise ValueError("STEPS_DIGEST_MISMATCH: campaign_lease steps_sha256 must be 64 lowercase hex chars")
         if existing is None:
             if wave_idx != 0:
                 raise ValueError(f"First wave for campaign '{cid}' must have wave_index=0, got {wave_idx}")
@@ -1509,10 +1523,6 @@ class CampaignLeaseLedger:
                 self._active_session_campaign[sess_key] = cid
             return _snapshot_lease_rec(rec)
 
-        if existing.get("session_key") and sess_key != existing["session_key"]:
-            raise CampaignBudgetConflictError(
-                f"APPROVAL_BUDGET_EXCEEDED: campaign '{cid}' is locked to a different session"
-            )
         bind_session = not existing.get("session_key") and bool(sess_key)
         if issued_at_ms != int(existing["issued_at_ms"]):
             raise CampaignBudgetConflictError(
@@ -1630,6 +1640,7 @@ class CampaignLeaseLedger:
                 ts=ts,
                 require_steps_sha=True,
                 conflict_on_window=True,
+                validate_steps_sha=False,
             )
         )
         if issued_at_ms != int(existing["issued_at_ms"]):
@@ -1958,43 +1969,67 @@ def _verify_plaintext_rpc_step_digest(
 
 
 def _reject_nested_containers_in_doc(doc: dict[str, Any], label: str = "payload") -> None:
-    def _chk(step: Any, s_label: str) -> None:
-        if isinstance(step, dict):
-            nested = _ACTION_CONTAINER_KEYS.intersection(str(k).strip().lower() for k in step.keys())
+    def _chk_val(val: Any, v_label: str, depth: int = 0) -> None:
+        if depth > 16:
+            raise ValueError(f"PAYLOAD_INVALID: excessive nesting depth in {v_label}")
+        if isinstance(val, dict):
+            nested = _ACTION_CONTAINER_KEYS.intersection(str(k).strip().lower() for k in val.keys())
             if nested:
                 raise ValueError(
-                    f"PAYLOAD_INVALID: nested action container key(s) forbidden in {s_label}: {sorted(nested)}"
+                    f"PAYLOAD_INVALID: nested action container key(s) forbidden in {v_label}: {sorted(nested)}"
                 )
+            for dk, dv in val.items():
+                if isinstance(dv, (dict, list)):
+                    _chk_val(dv, f"{v_label}.{dk}", depth + 1)
+        elif isinstance(val, list):
+            for idx, item in enumerate(val):
+                if isinstance(item, (dict, list)):
+                    _chk_val(item, f"{v_label}[{idx}]", depth + 1)
 
     def _chk_groups(groups: Any, g_label: str) -> None:
         if isinstance(groups, list):
             for g_idx, grp in enumerate(groups):
                 if isinstance(grp, dict):
-                    steps = grp.get("steps")
-                    if isinstance(steps, list):
-                        for s_idx, step in enumerate(steps):
-                            _chk(step, f"{g_label}[{g_idx}].steps[{s_idx}]")
-                    rec_nav = grp.get("recovery_nav")
-                    if isinstance(rec_nav, list):
-                        for r_idx, rstep in enumerate(rec_nav):
-                            _chk(rstep, f"{g_label}[{g_idx}].recovery_nav[{r_idx}]")
+                    bad_grp = {"item_groups", "waves"}.intersection(
+                        str(k).strip().lower() for k in grp.keys()
+                    )
+                    if bad_grp:
+                        raise ValueError(
+                            f"PAYLOAD_INVALID: nested action container key(s) forbidden in {g_label}[{g_idx}]: {sorted(bad_grp)}"
+                        )
+                    for gk, gv in grp.items():
+                        gkn = str(gk).strip().lower()
+                        if gkn == "steps" and isinstance(gv, list):
+                            for s_idx, step in enumerate(gv):
+                                _chk_val(step, f"{g_label}[{g_idx}].steps[{s_idx}]")
+                        elif gkn == "recovery_nav" and isinstance(gv, list):
+                            for r_idx, rstep in enumerate(gv):
+                                _chk_val(rstep, f"{g_label}[{g_idx}].recovery_nav[{r_idx}]")
 
-    if isinstance(doc.get("steps"), list):
-        for idx, step in enumerate(doc["steps"]):
-            _chk(step, f"{label}.steps[{idx}]")
-    if isinstance(doc.get("item_groups"), list):
-        _chk_groups(doc["item_groups"], f"{label}.item_groups")
-    if isinstance(doc.get("waves"), list):
-        for w_idx, w in enumerate(doc["waves"]):
-            if isinstance(w, dict):
-                if isinstance(w.get("steps"), list):
-                    for s_idx, step in enumerate(w["steps"]):
-                        _chk(step, f"{label}.waves[{w_idx}].steps[{s_idx}]")
-                if isinstance(w.get("scroll_steps"), list):
-                    for s_idx, step in enumerate(w["scroll_steps"]):
-                        _chk(step, f"{label}.waves[{w_idx}].scroll_steps[{s_idx}]")
-                if isinstance(w.get("item_groups"), list):
-                    _chk_groups(w["item_groups"], f"{label}.waves[{w_idx}].item_groups")
+    for tk, tv in doc.items():
+        tkn = str(tk).strip().lower()
+        if tkn == "steps" and isinstance(tv, list):
+            for idx, step in enumerate(tv):
+                _chk_val(step, f"{label}.steps[{idx}]")
+        elif tkn == "item_groups" and isinstance(tv, list):
+            _chk_groups(tv, f"{label}.item_groups")
+        elif tkn == "waves" and isinstance(tv, list):
+            for w_idx, w in enumerate(tv):
+                if isinstance(w, dict):
+                    if any(str(k).strip().lower() == "waves" for k in w.keys()):
+                        raise ValueError(
+                            f"PAYLOAD_INVALID: nested action container key(s) forbidden in {label}.waves[{w_idx}]: ['waves']"
+                        )
+                    for wk, wv in w.items():
+                        wkn = str(wk).strip().lower()
+                        if wkn == "steps" and isinstance(wv, list):
+                            for s_idx, step in enumerate(wv):
+                                _chk_val(step, f"{label}.waves[{w_idx}].steps[{s_idx}]")
+                        elif wkn == "scroll_steps" and isinstance(wv, list):
+                            for s_idx, step in enumerate(wv):
+                                _chk_val(step, f"{label}.waves[{w_idx}].scroll_steps[{s_idx}]")
+                        elif wkn == "item_groups" and isinstance(wv, list):
+                            _chk_groups(wv, f"{label}.waves[{w_idx}].item_groups")
 
 
 def _verify_plaintext_lease_digests(
@@ -2148,25 +2183,27 @@ def _validate_phase0_relay_payload(payload: dict[str, Any], *, slot: str | None 
             raise Phase0MutationForbiddenError(f"PHASE0_MUTATION_FORBIDDEN: {exc}") from exc
         if env_v2.get("campaign_lease") is not None:
             raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: INVESTIGATE cannot attach campaign_lease")
-        if "item_groups" in env_v2:
+        env_norm_keys = {str(k).strip().lower() for k in env_v2.keys()}
+        if "item_groups" in env_norm_keys:
             raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: item_groups[] rejected in INVESTIGATE")
-        if "waves" in env_v2:
+        if "waves" in env_norm_keys:
             raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: waves[] rejected in INVESTIGATE")
+    payload_norm_keys = {str(k).strip().lower() for k in payload.keys()}
+    if "item_groups" in payload_norm_keys:
+        raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: item_groups[] rejected in INVESTIGATE")
+    if "waves" in payload_norm_keys:
+        raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: waves[] rejected in INVESTIGATE")
+    if "cmd" in payload_norm_keys and "steps" in payload_norm_keys:
+        raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: cannot mix 'cmd' and 'steps' in INVESTIGATE")
     if _chaos_crypto is not None:
-        if any(k in payload for k in ("cmd", "steps", "item_groups", "waves")):
+        if payload_norm_keys.intersection({"cmd", "steps", "item_groups", "waves"}):
             try:
                 _chaos_crypto.validate_phase0_investigate_steps(payload, slot=slot)
             except _chaos_crypto.ReadOnlyViolationError as exc:
                 raise Phase0MutationForbiddenError(str(exc)) from exc
         return
-    if payload.get("item_groups") is not None:
-        raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: item_groups[] rejected in INVESTIGATE")
-    if payload.get("waves") is not None:
-        raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: waves[] rejected in INVESTIGATE")
-    if env_v2 is not None and not any(k in payload for k in ("cmd", "steps")):
+    if env_v2 is not None and not payload_norm_keys.intersection({"cmd", "steps"}):
         return
-    if "cmd" in payload and "steps" in payload:
-        raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: cannot mix 'cmd' and 'steps' in INVESTIGATE")
     extracted: list[Any] = []
     if "cmd" in payload:
         extracted.append(payload)
@@ -3764,6 +3801,32 @@ async def _execute_drive_task_payload(
     except ValueError as exc:
         return _drive_error_result(task_id, str(exc), include_approvals=True)
 
+    doc_norm_keys = {str(k).strip().lower() for k in task_doc.keys()}
+    if "waves" in doc_norm_keys:
+        return _drive_error_result(
+            task_id,
+            "PAYLOAD_INVALID: Unsupported 'waves' container on Drive task.",
+            error_code="PAYLOAD_INVALID",
+            include_approvals=True,
+        )
+    if any(str(k).strip().lower() == "item_groups" and not isinstance(v, list) for k, v in task_doc.items()):
+        return _drive_error_result(
+            task_id,
+            "PAYLOAD_INVALID: 'item_groups' must be a JSON array.",
+            error_code="PAYLOAD_INVALID",
+            include_approvals=True,
+        )
+    if any(str(k).strip().lower() == "steps" and not isinstance(v, list) for k, v in task_doc.items()):
+        return _drive_error_result(
+            task_id,
+            "PAYLOAD_INVALID: 'steps' must be a JSON array.",
+            error_code="PAYLOAD_INVALID",
+            include_approvals=True,
+        )
+    try:
+        _reject_nested_containers_in_doc(task_doc, "Drive task")
+    except ValueError as exc:
+        return _drive_error_result(task_id, str(exc), error_code="PAYLOAD_INVALID", include_approvals=True)
     lease_doc = task_doc.get("campaign_lease")
     if isinstance(task_doc.get("item_groups"), list):
         if not isinstance(lease_doc, dict):
@@ -3809,10 +3872,6 @@ async def _execute_drive_task_payload(
         }
 
     steps = task_doc.get("steps") if isinstance(task_doc.get("steps"), list) else []
-    try:
-        _reject_nested_containers_in_doc(task_doc, "Drive task")
-    except ValueError as exc:
-        return _drive_error_result(task_id, str(exc), error_code="PAYLOAD_INVALID", include_approvals=True)
     for s_idx, s in enumerate(steps):
         if isinstance(s, dict):
             try:
@@ -5468,7 +5527,6 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         raise ValueError(
                             f"PAYLOAD_INVALID: /rpc does not accept container/goal key(s): {sorted(bad_rpc_keys)}"
                         )
-                    _reject_nested_containers_in_doc(payload, "/rpc payload")
                 except Phase0MutationForbiddenError as exc:
                     await _send_http_json(
                         writer,
@@ -5654,20 +5712,30 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 )
                 return
 
-            if body.get("waves") is not None:
+            if any(str(k).strip().lower() == "waves" for k in body.keys()):
                 await _send_http_json(
                     writer,
                     400,
                     "Bad Request",
-                    {"ok": False, "error": "Unsupported 'waves' container on /batch."},
+                    {"ok": False, "error_code": "PAYLOAD_INVALID", "error": "Unsupported 'waves' container on /batch."},
                 )
                 return
-            if body.get("item_groups") is not None and not isinstance(body.get("item_groups"), list):
+            if any(str(k).strip().lower() == "item_groups" and not isinstance(v, list) for k, v in body.items()):
                 await _send_http_json(
                     writer,
                     400,
                     "Bad Request",
-                    {"ok": False, "error": "'item_groups' must be a JSON array."},
+                    {"ok": False, "error_code": "PAYLOAD_INVALID", "error": "'item_groups' must be a JSON array."},
+                )
+                return
+            try:
+                _reject_nested_containers_in_doc(body, "/batch")
+            except ValueError as exc:
+                await _send_http_json(
+                    writer,
+                    400,
+                    "Bad Request",
+                    {"ok": False, "error_code": "PAYLOAD_INVALID", "error": str(exc)},
                 )
                 return
             try:
@@ -5750,16 +5818,6 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     400,
                     "Bad Request",
                     {"ok": False, "error": "'steps' must be a JSON array."},
-                )
-                return
-            try:
-                _reject_nested_containers_in_doc(body, "/batch")
-            except ValueError as exc:
-                await _send_http_json(
-                    writer,
-                    400,
-                    "Bad Request",
-                    {"ok": False, "error_code": "PAYLOAD_INVALID", "error": str(exc)},
                 )
                 return
             for s_idx, s in enumerate(steps):
