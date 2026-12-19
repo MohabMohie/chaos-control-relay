@@ -189,7 +189,12 @@ def analyze_relay(path: Path) -> dict[str, Any]:
     }
 
 
-def check_parity(relay_path: Path, upstream_path: Path | None = None) -> dict[str, Any]:
+def check_parity(
+    relay_path: Path,
+    upstream_path: Path | None = None,
+    *,
+    all_symbols: bool = False,
+) -> dict[str, Any]:
     relay = analyze_relay(relay_path)
     relay_symbols = set(relay["functions"]) | set(relay["classes"])
     relay_routes = set(relay["routes"])
@@ -244,6 +249,20 @@ def check_parity(relay_path: Path, upstream_path: Path | None = None) -> dict[st
         if extra_shared_routes:
             drift.append(f"extra shared routes vs upstream: {', '.join(extra_shared_routes)}")
 
+        if all_symbols:
+            relay_non_private = {
+                sym for sym in relay_symbols if not sym.startswith("_") and sym not in required_symbol_set
+            }
+            upstream_non_private = {
+                sym for sym in upstream_symbols if not sym.startswith("_") and sym not in required_symbol_set
+            }
+            missing_non_private = sorted(upstream_non_private - relay_non_private)
+            extra_non_private = sorted(relay_non_private - upstream_non_private)
+            if missing_non_private:
+                drift.append(f"missing non-private symbols vs upstream: {', '.join(missing_non_private)}")
+            if extra_non_private:
+                drift.append(f"extra non-private symbols vs upstream: {', '.join(extra_non_private)}")
+
     if errors:
         status = "standalone_fail"
         ok = False
@@ -271,14 +290,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--relay", type=Path, default=default_relay, help="Path to standalone relay Python file")
     ap.add_argument("--upstream", type=Path, default=None, help="Optional upstream relay Python file to compare")
+    ap.add_argument(
+        "--all-symbols",
+        action="store_true",
+        help="With --upstream, also report deltas across all non-private top-level symbols",
+    )
     ap.add_argument("--json", action="store_true", help="Emit JSON output")
     args = ap.parse_args(argv)
 
     relay_path = args.relay.expanduser()
     upstream_path = args.upstream.expanduser() if args.upstream is not None else None
+    if args.all_symbols and upstream_path is None:
+        ap.error("--all-symbols requires --upstream")
 
     try:
-        result = check_parity(relay_path, upstream_path=upstream_path)
+        result = check_parity(relay_path, upstream_path=upstream_path, all_symbols=args.all_symbols)
     except (OSError, UnicodeDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
